@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# [独播库  更新于:2026-11-03 00:20]
+# [独播库  更新于:2026-11-15 06:20]
 import base64
 import json
 import re
@@ -28,13 +28,15 @@ VOD_ID_PREFIX = ""
 CLASSES = [
     ("1", "电影"),
     ("2", "连续剧"),
-    ("13", "陆剧"),
-    ("15", "日韩剧"),
-    ("14", "台泰剧"),
     ("21", "短剧"),
     ("3", "综艺"),
     ("4", "动漫"),
 ]
+# 连续剧子类（地区分组）→ 类型筛选（2026-11-14 约定：只留主分类，子分类做筛选）
+SUBS = {
+    "2": [("13", "陆剧"), ("15", "日韩剧"), ("14", "台泰剧")],
+}
+SUB_TIDS = {t for _subs in SUBS.values() for t, _n in _subs}
 
 
 class Spider(BaseSpider):
@@ -114,6 +116,14 @@ class Spider(BaseSpider):
         if tid.startswith("tag/"):
             name = unquote(tid.replace("tag/", "", 1))
             return self._search_resp(self._fetch_search(name, pg), pg)
+        # 2026-11-14：子分类筛选选中的是子 tid → 直接用子 tid 查（/vodshow/{子tid}-...）；
+        # 否则（genre 文本/全部）保留原 tid，type 走 f[2]（"all" 视为无筛选移除）
+        t = extend.get("type")
+        if t and t in SUB_TIDS:
+            tid = t
+            extend = {k: v for k, v in extend.items() if k != "type"}
+        elif not t or t == "all":
+            extend = {k: v for k, v in extend.items() if k != "type"}
         items, pagecount = self._fetch_list_page(tid, pg, extend)
         return self._list_resp(items, pg, pagecount)
 
@@ -555,6 +565,12 @@ class Spider(BaseSpider):
         fl = [order, class_f, area_f, year_f, lang_f, letter_f]
         for c in classes:
             filters[c["type_id"]] = fl
+        # 2026-11-14：把子分类（陆剧/日韩剧/台泰剧）并入对应主分类的类型筛选（v=子 tid）
+        for main_tid, subs in SUBS.items():
+            for _f in filters.get(main_tid, []):
+                if isinstance(_f, dict) and _f.get("key") == "class":
+                    _f["value"] = _f["value"] + [{"n": n, "v": t} for t, n in subs]
+                    break
         return filters
 
 

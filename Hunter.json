@@ -132,10 +132,10 @@
       "ext": ""
     },
     {
-      "key": "local_[剧]红果短剧",
-      "name": "[剧]红果短剧ᵖʸ",
+      "key": "local_红果短剧",
+      "name": "红果短剧ᵖʸ",
       "type": 3,
-      "api": "./File/py/Hunter/[剧]红果短剧.py",
+      "api": "./File/py/Hunter/红果短剧.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -216,10 +216,10 @@
       "ext": ""
     },
     {
-      "key": "local_[影]6080新视觉",
-      "name": "[影]6080新视觉ᵖʸ",
+      "key": "local_[Aure][影]6080影院",
+      "name": "[Aure][影]6080影院ᵖʸ",
       "type": 3,
-      "api": "./File/py/Hunter/[影]6080新视觉.py",
+      "api": "./File/py/Hunter/[Aure][影]6080影院.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -342,10 +342,10 @@
       "ext": ""
     },
     {
-      "key": "local_[影]农民影视",
-      "name": "[影]农民影视ᵖʸ",
+      "key": "local_[Aure][影]鱼塘社影视",
+      "name": "[Aure][影]鱼塘社影视ᵖʸ",
       "type": 3,
-      "api": "./File/py/Hunter/[影]农民影视.py",
+      "api": "./File/py/Hunter/[Aure][影]鱼塘社影视.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -692,6 +692,20 @@
       "ext": ""
     },
     {
+      "key": "local_菠菜园",
+      "name": "菠菜园ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Hunter/菠菜园.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect"
+      },
+      "ext": ""
+    },
+    {
       "key": "local_[影]爱瓜影视",
       "name": "[影]爱瓜影视ᵖʸ",
       "type": 3,
@@ -762,10 +776,10 @@
       "ext": ""
     },
     {
-      "key": "local_[影]看戏影视",
-      "name": "[影]看戏影视ᵖʸ",
+      "key": "local_[Aure][影]看戏影视",
+      "name": "[Aure][影]看戏影视ᵖʸ",
       "type": 3,
-      "api": "./File/py/Hunter/[影]看戏影视.py",
+      "api": "./File/py/Hunter/[Aure][影]看戏影视.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -846,6 +860,20 @@
       "ext": ""
     },
     {
+      "key": "local_[Aure][影]河豚4K",
+      "name": "[Aure][影]河豚4Kᵖʸ",
+      "type": 3,
+      "api": "./File/py/Hunter/[Aure][影]河豚4K.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect"
+      },
+      "ext": ""
+    },
+    {
       "key": "local_[影]魔法影视",
       "name": "[影]魔法影视ᵖʸ",
       "type": 3,
@@ -860,24 +888,10 @@
       "ext": ""
     },
     {
-      "key": "local_[影]鱼塘社",
-      "name": "[影]鱼塘社ᵖʸ",
+      "key": "local_[Aure][影]6080新视觉影视",
+      "name": "[Aure][影]6080新视觉影视ᵖʸ",
       "type": 3,
-      "api": "./File/py/Hunter/[影]鱼塘社.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1,
-      "order_num": 0,
-      "style": {
-        "type": "rect"
-      },
-      "ext": ""
-    },
-    {
-      "key": "local_[音]凤梨音乐",
-      "name": "[音]凤梨音乐ᵖʸ",
-      "type": 3,
-      "api": "./File/py/Hunter/[音]凤梨音乐.py",
+      "api": "./File/py/Hunter/[Aure][影]6080新视觉影视.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -892,20 +906,6 @@
       "name": "[音]千千音乐ᵖʸ",
       "type": 3,
       "api": "./File/py/Hunter/[音]千千音乐.py",
-      "searchable": 1,
-      "quickSearch": 1,
-      "filterable": 1,
-      "order_num": 0,
-      "style": {
-        "type": "rect"
-      },
-      "ext": ""
-    },
-    {
-      "key": "local_[音]影子音乐",
-      "name": "[音]影子音乐ᵖʸ",
-      "type": 3,
-      "api": "./File/py/Hunter/[音]影子音乐.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -1011,8 +1011,8 @@
       }
     },
     {
-      "key": "猎人直播",
-      "name": "꒰ঌ猎人直播໒꒱",
+      "key": "TXT直播",
+      "name": "꒰ঌTXT直播໒꒱",
       "jar": "./jar/pro.jar",
       "type": 3,
       "api": "csp_ProxySpider",

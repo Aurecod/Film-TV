@@ -4,6 +4,7 @@ import base64
 import binascii
 import bisect
 import hashlib
+import gzip
 import json
 import os
 import lzma
@@ -14,6 +15,7 @@ import tempfile
 import concurrent.futures
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
@@ -220,6 +222,29 @@ def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     return _pure_cbc_decrypt(key, iv, data)
 
 
+def _pure_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    cipher = _PureAES128(key)
+    prev = bytearray(iv)
+    out = bytearray()
+    for off in range(0, len(data), 16):
+        block = bytearray(a ^ b for a, b in zip(data[off:off + 16], prev))
+        enc = cipher.encrypt_block(bytes(block))
+        out += enc
+        prev = bytearray(enc)
+    return bytes(out)
+
+
+def _aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    if not data:
+        return b""
+    if AES_BACKEND == "cryptography":
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        return encryptor.update(data) + encryptor.finalize()
+    if AES_BACKEND == "pycryptodome":
+        return CryptoAES.new(key, CryptoAES.MODE_CBC, iv).encrypt(data)
+    return _pure_cbc_encrypt(key, iv, data)
+
+
 SITE = "https://hongguoduanju.com"
 EPISODE_PREFIX = "hg-episode-v1:"
 # 红果每集视频模型按清晰度返回多条独立线路（360/480/540/720/1080），
@@ -261,6 +286,309 @@ _HG_CACHE_DIR = None
 _HG_CACHE_MAX_FILES = 8          # 最多保留集数
 _HG_CACHE_MAX_BYTES = 400 * 1024 * 1024  # 总容量约 400MB
 _HG_CACHE_MAX_AGE = 6 * 3600     # 超过 6 小时自动删
+
+# 中国出口代理（字节 fqnovel / log.snssdk.com 对非中国 IP 返回空 body）。
+# 由 init(extend) 的 {"proxy": "http://host:port"} 或环境变量 HG_PROXY / HTTPS_PROXY 设置。
+_HG_PROXY = ""
+
+
+def _hg_set_proxy(proxy: str | None) -> None:
+    global _HG_PROXY
+    value = ""
+    if proxy:
+        value = str(proxy).strip()
+    if not value:
+        # 只读专用 HG_PROXY，不读通用 HTTP(S)_PROXY（Minis 沙盒自带代理会误用）。
+        candidate = os.environ.get("HG_PROXY", "").strip()
+        if candidate:
+            value = candidate
+    _HG_PROXY = value
+
+
+def _hg_proxies() -> dict[str, str] | None:
+    if not _HG_PROXY:
+        return None
+    return {"http": _HG_PROXY, "https": _HG_PROXY}
+
+
+# ==================== 2026-11 新签名体系 ====================
+# 红果已从 gorgon/medusa/helios 迁到 argus(Simon64/128)+ladon，且播放走番茄短剧通道。
+# 移植自 zfdang/hongguo-open-player (GPL-3.0) argus.js + sm3.js。
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_SIMON_Z = 0x3DC94C3A046D678B
+
+
+def _rotl64(x, n):
+    n &= 63
+    return x & _MASK64 if n == 0 else ((x << n) | (x >> (64 - n))) & _MASK64
+
+
+def _rotr64(x, n):
+    n &= 63
+    return x & _MASK64 if n == 0 else ((x >> n) | (x << (64 - n))) & _MASK64
+
+
+_SM3_IV = (0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+           0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E)
+
+
+def _sm3_rotl(x, n):
+    n &= 31
+    return x & 0xFFFFFFFF if n == 0 else ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+
+def _sm3(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    src = bytes(data)
+    bit_len = len(src) * 8
+    pad_len = ((len(src) + 9 + 63) // 64) * 64
+    buf = bytearray(pad_len)
+    buf[:len(src)] = src
+    buf[len(src)] = 0x80
+    struct.pack_into(">Q", buf, pad_len - 8, bit_len)
+    state = list(_SM3_IV)
+    for off in range(0, pad_len, 64):
+        w = [struct.unpack_from(">I", buf, off + i * 4)[0] for i in range(16)]
+        w += [0] * 52
+        for i in range(16, 68):
+            x = w[i - 16] ^ w[i - 9] ^ _sm3_rotl(w[i - 3], 15)
+            w[i] = (x ^ _sm3_rotl(x, 15) ^ _sm3_rotl(x, 23) ^ _sm3_rotl(w[i - 13], 7) ^ w[i - 6]) & 0xFFFFFFFF
+        a, b, c, d, e, f, g, h = state
+        for i in range(64):
+            a12 = _sm3_rotl(a, 12)
+            s1 = _sm3_rotl((a12 + e + _sm3_rotl(0x79CC4519 if i < 16 else 0x7A879D8A, i)) & 0xFFFFFFFF, 7)
+            s2 = s1 ^ a12
+            ff = (a ^ b ^ c) if i < 16 else ((a & b) | (a & c) | (b & c))
+            gg = (e ^ f ^ g) if i < 16 else ((e & f) | ((~e & 0xFFFFFFFF) & g))
+            tt1 = (ff + d + s2 + (w[i] ^ w[i + 4])) & 0xFFFFFFFF
+            tt2 = (gg + h + s1 + w[i]) & 0xFFFFFFFF
+            d, c, b, a = c, _sm3_rotl(b, 9), a, tt1
+            h, g, f = g, _sm3_rotl(f, 19), e
+            e = (tt2 ^ _sm3_rotl(tt2, 9) ^ _sm3_rotl(tt2, 17)) & 0xFFFFFFFF
+        state = [(x ^ y) & 0xFFFFFFFF for x, y in zip(state, [a, b, c, d, e, f, g, h])]
+    return struct.pack(">8I", *state)
+
+
+class _HGProto:
+    def __init__(self):
+        self.fields = []
+
+    def varint(self, idx, v):
+        self.fields.append((idx, 0, int(v) & _MASK64))
+        return self
+
+    def blob(self, idx, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self.fields.append((idx, 2, bytes(data)))
+        return self
+
+    def utf8(self, idx, s):
+        return self.blob(idx, ("" if s is None else str(s)).encode("utf-8"))
+
+    def message(self, idx, nested):
+        return self.blob(idx, nested.to_buf())
+
+    @staticmethod
+    def _vi(n):
+        out = bytearray()
+        n &= _MASK64
+        while n >= 0x80:
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        out.append(n)
+        return bytes(out)
+
+    def to_buf(self):
+        parts = bytearray()
+        for tag, typ, val in self.fields:
+            parts += self._vi((tag << 3) | typ)
+            if typ == 0:
+                parts += self._vi(val)
+            else:
+                parts += self._vi(len(val))
+                parts += val
+        return bytes(parts)
+
+
+def _simon_expand(key):
+    ks = [int.from_bytes(key[i * 8:(i + 1) * 8], "little") for i in range(4)]
+    for i in range(4, 72):
+        tmp = _rotr64(ks[i - 1], 3) ^ ks[i - 3]
+        tmp ^= _rotr64(tmp, 1)
+        ks.append((~ks[i - 4] ^ tmp ^ ((_SIMON_Z >> ((i - 4) % 62)) & 1) ^ 3) & _MASK64)
+    return ks
+
+
+def _simon_encrypt(key, data):
+    ks = _simon_expand(key)
+    out = bytearray(len(data))
+    for i in range(0, len(data), 16):
+        xi = int.from_bytes(data[i:i + 8], "little")
+        xi1 = int.from_bytes(data[i + 8:i + 16], "little")
+        for rk in ks:
+            tmp = xi1
+            f = _rotl64(xi1, 1) & _rotl64(xi1, 8)
+            xi1 = (xi ^ f ^ _rotl64(xi1, 2) ^ rk) & _MASK64
+            xi = tmp
+        out[i:i + 8] = xi.to_bytes(8, "little")
+        out[i + 8:i + 16] = xi1.to_bytes(8, "little")
+    return bytes(out)
+
+
+def _ladon_table(md5_hex):
+    ht = bytearray(288)
+    src = md5_hex.encode("utf-8")[:32]
+    ht[:len(src)] = src
+    b0 = int.from_bytes(ht[0:8], "little")
+    b8 = int.from_bytes(ht[8:16], "little")
+    temp = [int.from_bytes(ht[16:24], "little"), int.from_bytes(ht[24:32], "little")]
+    for i in range(34):
+        x8 = (_rotr64(b8, 8) + b0) & _MASK64
+        x8 ^= i
+        temp.append(x8)
+        x8 ^= _rotl64(b0, 3)
+        struct.pack_into("<Q", ht, (i + 1) * 8, x8 & _MASK64)
+        b0 = x8
+        b8 = temp.pop(0)
+    return [int.from_bytes(ht[i * 8:(i + 1) * 8], "little") for i in range(36)]
+
+
+def _ladon_encrypt(khronos, lc_id, aid, random_bytes):
+    data = ("%d-%d-%s" % (khronos, lc_id, aid)).encode("utf-8")
+    ht = _ladon_table(hashlib.md5(bytes(random_bytes) + str(aid).encode("utf-8")).hexdigest())
+    pad = 16 - (len(data) % 16)
+    inp = bytearray(data + bytes([pad]) * pad)
+    out = bytearray()
+    for i in range(0, len(inp), 16):
+        d0 = int.from_bytes(inp[i:i + 8], "little")
+        d1 = int.from_bytes(inp[i + 8:i + 16], "little")
+        for r in range(34):
+            d1 = (ht[r] ^ ((d0 + _rotr64(d1, 8)) & _MASK64)) & _MASK64
+            d0 = (d1 ^ _rotl64(d0, 3)) & _MASK64
+        out += d0.to_bytes(8, "little") + d1.to_bytes(8, "little")
+    return base64.b64encode(bytes(random_bytes) + bytes(out)).decode()
+
+
+_HG_SIGN_KEY = bytes.fromhex("fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304")
+_HG_ARGUS_AES_KEY = bytes.fromhex("d31e3718288a1027baab59f146a09a9c")
+_HG_ARGUS_AES_IV = bytes.fromhex("ea180a0336ed352fcd24e4d50018ae54")
+_HG_MAGIC8 = bytes([0xF2, 0xF7, 0xFC, 0xFF, 0xF2, 0xF7, 0xFC, 0xFF])
+_HG_TAIL9 = bytes([0xEA, 0xFB, 0x2C, 0xFE, 0x85, 0x68, 0x51, 0x91, 0x54])
+_HG_LICENSE_ID = 1611921764
+
+
+def _pkcs7(buf):
+    pad = 16 - (len(buf) % 16)
+    return buf + bytes([pad]) * pad
+
+
+def _hg_qparam(query, name):
+    if not query:
+        return None
+    from urllib.parse import unquote
+    for part in query.split("&"):
+        eq = part.find("=")
+        k = part if eq < 0 else part[:eq]
+        if unquote(k) == name:
+            return "" if eq < 0 else unquote(part[eq + 1:])
+    return None
+
+
+def _argus_sign(query, stub_hex, ts, aid, device_id, install_id, rand_field):
+    bean = _HGProto()
+    bean.varint(1, 1077940818).varint(2, 2).varint(3, rand_field & 0xFFFFFFFF)
+    bean.utf8(4, str(1967 if aid == 0 else aid)).utf8(5, device_id or "")
+    bean.utf8(6, str(_HG_LICENSE_ID)).utf8(7, _hg_qparam(query, "version_name") or "")
+    bean.utf8(8, "v04.04.05-ov-android").varint(9, 134744640).blob(10, b"\0" * 8).varint(11, 0)
+    bean.varint(12, (int(ts) << 1) & 0xFFFFFFFF)
+    bean.blob(13, _sm3(bytes.fromhex(stub_hex))[:6] if stub_hex else _sm3(b"\0" * 16)[:6])
+    bean.blob(14, _sm3(query.encode("utf-8"))[:6] if query else _sm3(b"\0" * 16)[:6])
+    sub15 = _HGProto()
+    sub15.varint(1, 1).varint(2, 1).varint(3, 1).varint(7, 0xC792ECCC)
+    bean.message(15, sub15)
+    bean.utf8(16, install_id or "").utf8(20, "none").varint(21, 738)
+    sub23 = _HGProto()
+    sub23.utf8(1, "NX551J").varint(2, 8196).varint(4, 0x80E0D800)
+    bean.message(23, sub23)
+    bean.varint(25, 2)
+    enc_pb = _simon_encrypt(_HG_SIGN_KEY, _pkcs7(bean.to_buf()))
+    un = _HG_MAGIC8 + enc_pb + _HG_TAIL9
+    buf = bytearray(len(un))
+    buf[:8] = _HG_MAGIC8
+    for i in range(8, len(un)):
+        buf[i] = un[i] ^ _HG_MAGIC8[i % 8]
+    buf.reverse()
+    encrypted = _aes_cbc_encrypt(_HG_ARGUS_AES_KEY, _HG_ARGUS_AES_IV, _pkcs7(bytes(buf) + b"ao"))
+    return base64.b64encode(b"\xf2\x81" + encrypted).decode()
+
+
+def _hg_sign_headers(query, body, ts, aid=1967):
+    aid_val = int(_hg_qparam(query, "aid") or aid or 1967)
+    stub = hashlib.md5(bytes(body)).hexdigest() if body else ""
+    rand_field = struct.unpack("<i", os.urandom(4))[0]
+    headers = {
+        "x-ss-req-ticket": str(int(ts) * 1000),
+        "x-khronos": str(int(ts)),
+        "x-ladon": _ladon_encrypt(int(ts), _HG_LICENSE_ID, aid_val, os.urandom(4)),
+        "x-argus": _argus_sign(query, stub, int(ts), aid_val,
+                               _hg_qparam(query, "device_id") or "",
+                               _hg_qparam(query, "iid") or "", rand_field),
+    }
+    if stub:
+        headers["x-ss-stub"] = stub.upper()
+    return headers
+
+
+_HG_REGISTER_URL = ("https://log5-applog-lf.fqnovel.com/service/2/device_register/"
+                    "?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin"
+                    "&use_store_region_cookie=1")
+_HG_KDF_SALT = bytes.fromhex(
+    "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
+    "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")
+
+_DEVICE_PAIR_FILE = "hg_device_pair.json"
+
+
+def _hg_device_pair_save(pair: Mapping[str, Any]) -> None:
+    try:
+        path = os.path.join(_hg_cache_dir(), _DEVICE_PAIR_FILE)
+        data = {"device_id": str(pair.get("device_id") or ""),
+                "install_id": str(pair.get("install_id") or ""),
+                "cdid": str(pair.get("cdid") or ""),
+                "cookie": str(pair.get("cookie") or ""),
+                "ts": int(time.time())}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+    except Exception:
+        pass
+
+
+def _hg_device_pair_load() -> dict[str, str] | None:
+    try:
+        path = os.path.join(_hg_cache_dir(), _DEVICE_PAIR_FILE)
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        did = str(data.get("device_id") or "")
+        iid = str(data.get("install_id") or "")
+        if did.isdigit() and iid.isdigit() and len(did) >= 8 and len(iid) >= 8:
+            return {"device_id": did, "install_id": iid,
+                    "cdid": str(data.get("cdid") or ""),
+                    "cookie": str(data.get("cookie") or "")}
+    except Exception:
+        pass
+    return None
+
+
+_HG_REGISTER_URL = ("https://log5-applog-lf.fqnovel.com/service/2/device_register/"
+                    "?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin"
+                    "&use_store_region_cookie=1")
+_HG_KDF_SALT = bytes.fromhex(
+    "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
+    "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")
+
+_DEVICE_PAIR_FILE = "hg_device_pair.json"
 
 
 def _hg_cache_dir() -> str:
@@ -587,6 +915,9 @@ def _hg_category_page(route, cat, page):
     return p
 
 VIDEO_URL = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/"
+_HG_SHORT_API = "https://api3-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/"
+_HG_SHORT_UA = "com.dragon.read"
+_HG_PLAY_UA = ("com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)")
 UA = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 APP_UA = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
 MEDIA_UA = "com.phoenix.read/71332"
@@ -671,13 +1002,22 @@ def _router_data(html: str) -> dict[str, Any]:
     return value
 
 def _media_url(item: Mapping[str, Any]) -> str:
-    return _first(
+    raw = _first(
         item.get("main_url"),
         item.get("backup_url"),
         item.get("backup_url_1"),
         item.get("play_addr"),
         item.get("url"),
     )
+    if raw and not raw.startswith("http"):
+        try:
+            decoded = _b64(raw)
+            text = decoded.decode("utf-8", "replace")
+            if text.startswith("http"):
+                return text
+        except Exception:
+            pass
+    return raw
 
 def _spade_value(item: Mapping[str, Any]) -> str:
     encrypt_info = item.get("encrypt_info")
@@ -933,7 +1273,7 @@ def _range_get(url: str, start: int, end: int) -> tuple[bytes, int]:
         if attempt:
             time.sleep(_RANGE_FETCH_BACKOFF_SECONDS * attempt)
         try:
-            response = requests.get(url, headers=headers, timeout=60)
+            response = requests.get(url, headers=headers, timeout=60, proxies=_hg_proxies())
         except requests.RequestException as error:
             last_error = error
             continue
@@ -1158,68 +1498,120 @@ def _is_empty_model_error(err: BaseException) -> bool:
     )
 
 
-def _register_device_pair() -> tuple[str, str] | None:
+def _register_device_pair() -> dict[str, str] | None:
+    """2026-11 新版匿名设备注册：log5-applog-lf + gzip + AES-128-CBC（KDF sha512）。"""
     try:
         import uuid as _uuid
-        openudid = "".join(random.choice("0123456789abcdef") for _ in range(16))
-        header = {"display_name": "红果免费短剧", "aid": 8662, "app_version": "7.3.5.32", "version_code": 73532, "manifest_version_code": 73532, "update_version_code": 73532, "channel": "update_64", "package": "com.phoenix.read", "app_language": "zh", "os": "Android", "os_version": "16", "os_api": 36, "device_model": "25053RT47C", "device_brand": "Redmi", "device_manufacturer": "Xiaomi", "cpu_abi": "arm64-v8a", "density_dpi": 520, "display_density": "xxhdpi", "resolution": "2772x1280", "language": "zh", "timezone": 8, "access": "wifi", "openudid": openudid, "clientudid": str(_uuid.uuid4()), "cdid": str(_uuid.uuid4()), "region": "CN", "tz_name": "Asia/Shanghai", "tz_offset": 28800, "sim_region": "cn", "device_platform": "android", "not_request_sender": 0, "is_system_app": 0, "sdk_flavor": "china", "rom": "OS2.0", "rom_version": "BP2A.250605.031.A3"}
-        body = json.dumps({"magic_tag": "ss_app_log", "header": header, "_gen_time": int(time.time() * 1000)}).encode("utf-8")
-        qs = urlencode({"req_id": str(_uuid.uuid4()), "_rticket": int(time.time() * 1000)})
-        resp = requests.post(
-            "https://log.snssdk.com/service/2/device_register/?" + qs,
-            data=body,
-            headers={"User-Agent": "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", "Accept": "application/json", "Content-Type": "application/json; charset=utf-8"},
-            timeout=20,
-        )
+        now = int(time.time() * 1000)
+        cdid = str(_uuid.uuid4())
+        header = {
+            "display_name": "红果免费短剧", "update_version_code": 74332,
+            "manifest_version_code": 74332, "app_version_minor": "7.4.3.32", "aid": 8662,
+            "channel": "update_64", "package": "com.phoenix.read", "app_version": "7.4.3.32",
+            "version_code": 74332, "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo",
+            "sdk_target_version": 29, "git_hash": "3a88f4e", "os": "Android", "os_version": "16",
+            "os_api": 36, "device_model": "25053RT47C", "device_brand": "Redmi",
+            "device_manufacturer": "Redmi", "cpu_abi": "arm64-v8a", "release_build": "b5e187f",
+            "density_dpi": 520, "display_density": "mdpi", "resolution": "1280x2772",
+            "language": "zh", "timezone": 8, "access": "wifi", "not_request_sender": 0,
+            "carrier": "CHINA MOBILE", "mcc_mnc": "46000", "rom": "eng.root.20231116.160340",
+            "rom_version": "W528JS release-keys", "cdid": cdid,
+            "sig_hash": "56a962410c494bbaf0b58dba20cae56f", "openudid": binascii.hexlify(os.urandom(8)).decode(),
+            "clientudid": str(_uuid.uuid4()), "ipv6_list": [], "region": "CN",
+            "tz_name": "Asia/Shanghai", "tz_offset": 28800, "sim_region": "cn",
+            "sim_serial_number": [], "oaid_may_support": False, "req_id": str(_uuid.uuid4()),
+            "device_platform": "android",
+            "custom": {"account_region_src": "fallback", "account_region": "cn",
+                       "host_bit": 64, "dragon_device_type": "phone"},
+            "pre_installed_channel": "", "apk_first_install_time": now, "is_system_app": 0,
+            "sdk_flavor": "china", "guest_mode": 0,
+        }
+        raw = json.dumps({"magic_tag": "ss_app_log", "header": header, "_gen_time": now},
+                         separators=(",", ":")).encode("utf-8")
+        compressed = gzip.compress(raw)
+        rnd = os.urandom(32)
+        derived = hashlib.sha512(hashlib.sha512(rnd).digest() + _HG_KDF_SALT).digest()
+        plaintext = hashlib.sha512(compressed).digest() + compressed
+        pad = 16 - (len(plaintext) % 16)
+        plaintext += bytes([pad]) * pad
+        data = b"\x74\x63\x05\x10\x00\x00" + rnd + _aes_cbc_encrypt(derived[:16], derived[16:32], plaintext)
+        headers = {
+            "User-Agent": _HG_PLAY_UA, "Accept": "application/json",
+            "Content-Type": "application/octet-stream;tt-data=a", "log-encode-type": "gzip",
+            "x-ss-dp": "8662", "x-ss-req-ticket": str(now),
+            "x-vc-bdturing-sdk-version": "4.0.3.cn", "lc": "101", "sdk-version": "2",
+            "passport-sdk-version": "5051452", "x-neptune": "-8|50:51:59:30:40:47:49:39",
+            "x-ss-stub": hashlib.md5(data).hexdigest().upper(),
+        }
+        resp = requests.post(_HG_REGISTER_URL, headers=headers, data=data,
+                             timeout=20, proxies=_hg_proxies())
         if resp.status_code != 200:
             return None
-        data = resp.json()
-        did = str(data.get("device_id_str") or data.get("device_id") or "")
-        iid = str(data.get("install_id_str") or data.get("install_id") or "")
-        if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
-            return did, iid
+        j = resp.json()
+        did = str(j.get("device_id_str") or j.get("device_id") or "")
+        iid = str(j.get("install_id_str") or j.get("install_id") or "")
+        if not did.isdigit() or did == "0" or not iid.isdigit() or iid == "0":
+            return None
+        return {"device_id": did, "install_id": iid, "cdid": cdid,
+                "cookie": "store-region=cn-bj; store-region-src=did; install_id=" + iid}
     except Exception:
-        pass
-    return None
-
+        return None
 
 def _rotate_stream_device() -> dict[str, str]:
-    registered = _register_device_pair()
-    if registered is not None:
-        device_id, install_id = registered
-        is_registered = True
+    cached = _hg_device_pair_load()
+    if cached is not None:
+        pair = dict(cached)
     else:
-        device_id, install_id = _fresh_device_pair()
-        is_registered = False
-    pair = {"device_id": device_id, "install_id": install_id}
+        registered = _register_device_pair()
+        if registered is not None:
+            pair = registered
+            _hg_device_pair_save(registered)
+        else:
+            device_id, install_id = _fresh_device_pair()
+            pair = {"device_id": device_id, "install_id": install_id,
+                    "cdid": "%s-%s-4%s-%s-%s" % tuple(binascii.hexlify(os.urandom(n)).decode()
+                                                       for n in (4, 2, 3, 2, 6))}
     with _STREAM_LOCK:
-        stored = dict(pair)
-        stored["registered"] = is_registered
-        _STREAM_STATE["device"] = stored
+        _STREAM_STATE["device"] = dict(pair)
     return pair
-
 
 def _working_device_pair() -> dict[str, str] | None:
     with _STREAM_LOCK:
         pair = _STREAM_STATE.get("device")
     if isinstance(pair, dict) and pair.get("device_id") and pair.get("install_id"):
-        return {"device_id": str(pair["device_id"]), "install_id": str(pair["install_id"])}
+        out = {"device_id": str(pair["device_id"]), "install_id": str(pair["install_id"])}
+        if pair.get("cdid"):
+            out["cdid"] = str(pair["cdid"])
+        if pair.get("cookie"):
+            out["cookie"] = str(pair["cookie"])
+        return out
     return None
 
 
 def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
-    try:
-        return _video_model(video_id, config)
-    except Exception as err:
-        if not _is_empty_model_error(err):
-            raise
-    pair = _rotate_stream_device()
-    try:
-        config["device_id"] = pair["device_id"]
-        config["install_id"] = pair["install_id"]
-    except (TypeError, AttributeError):
-        config = pair
-    return _video_model(video_id, config)
+    last_err = None
+    current = dict(config) if isinstance(config, Mapping) else dict(config or {})
+    for attempt in range(4):
+        try:
+            return _video_model(video_id, current)
+        except Exception as err:
+            if not _is_empty_model_error(err):
+                raise
+            last_err = err
+        # 每次换全新注册设备（_rotate_stream_device 有缓存会返回相同设备）。
+        fresh = _register_device_pair()
+        if fresh is None:
+            fresh = _fresh_device_pair()
+        current = dict(fresh)
+        try:
+            if isinstance(config, dict):
+                config.clear()
+                config.update(fresh)
+        except Exception:
+            pass
+    if last_err is not None:
+        raise last_err
+    raise HongguoPluginError("video_model 数据为空")
 
 
 def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "1080") -> "_StreamSession":
@@ -1258,12 +1650,6 @@ def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "10
                 spade = _spade_value(item)
                 if not url or not spade:
                     raise HongguoPluginError("播放模型缺少地址或密钥材料")
-                key_seed = _key_seed_from_model(model)
-                if key_seed:
-                    try:
-                        url = _decrypt_spade_url(url, key_seed)
-                    except HongguoPluginError:
-                        pass
                 total, moov_start, moov = _fetch_moov(url)
                 session = _StreamSession(url, derive_content_key(spade), total, moov_start, moov)
                 with _STREAM_LOCK:
@@ -1363,15 +1749,27 @@ class _StreamHandler(BaseHTTPRequestHandler):
             self._fail(400, b"missing vid")
             return
         try:
+            with _STREAM_LOCK:
+                state_dev = dict(_STREAM_STATE.get("device") or {})
+            full_config = {
+                "device_id": params["device_id"] or state_dev.get("device_id", ""),
+                "install_id": params["install_id"] or state_dev.get("install_id", ""),
+                "cdid": state_dev.get("cdid", ""),
+                "cookie": state_dev.get("cookie", ""),
+            }
             session = _stream_session(
                 params["vid"],
-                {
-                    "device_id": params["device_id"],
-                    "install_id": params["install_id"],
-                },
+                full_config,
                 params["quality"],
             )
-        except Exception:
+        except Exception as exc:
+            try:
+                import traceback as _tb
+                with open("/tmp/hg_serve_err.txt", "a") as _f:
+                    _f.write("=== serve error ===\n")
+                    _tb.print_exc(file=_f)
+            except Exception:
+                pass
             self._fail(502, b"media session failed")
             return
         raw_range = self.headers.get("Range") or ""
@@ -3511,94 +3909,45 @@ def _device_config(config: Mapping[str, Any]) -> dict[str, str]:
     }
 
 def _video_model(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
-    devices = _device_config(config)
-    params = {
-        "iid": devices["install_id"],
-        "device_id": devices["device_id"],
-        "ac": "wifi",
-        "channel": "update_64",
-        "aid": "8662",
-        "app_name": "novelread",
-        "version_code": "71332",
-        "version_name": "7.1.3.32",
-        "device_platform": "android",
-        "os": "android",
-        "ssmix": "a",
-        "device_type": "25053RT47C",
-        "device_brand": "Redmi",
-        "language": "zh",
-        "os_api": "36",
-        "os_version": "16",
-        "manifest_version_code": "71332",
-        "resolution": "1280*2772",
-        "dpi": "520",
-        "update_version_code": "71332",
-        "host_abi": "arm64-v8a",
-        "dragon_device_type": "phone",
-        "pv_player": "71332",
-        "compliance_status": "0",
-        "need_personal_recommend": "1",
-        "player_so_load": "1",
-        "is_android_pad_screen": "0",
-    }
-    payload = {
-        "biz_param": {
-            "detail_page_version": 0,
-            "device_level": 3,
-            "disable_digg_stat": False,
-            "need_all_video_definition": True,
-            "need_mp4_align": False,
-            "use_os_player": False,
-            "use_server_dns": False,
-            "video_platform": 1024,
-        },
-        "mixed_video_id_map": {"1004": [video_id]},
-    }
-    request_headers = {
-        "User-Agent": APP_UA,
-        "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "Content-Type": "application/json; charset=UTF-8",
-        "x-xs-from-web": "0",
-        "x-ss-req-ticket": str(int(time.time() * 1000)),
-        "x-tt-request-tag": "t=0;n=0",
-        "sdk-version": "2",
-        "passport-sdk-version": "50561",
-        "x-vc-bdturing-sdk-version": "3.7.2.cn",
-    }
-    if devices.get("cookie"):
-        request_headers["Cookie"] = devices["cookie"]
-    signed_headers, signed_url = _core_sixgod(
-        VIDEO_URL,
-        params,
-        devices,
-        payload,
-        request_headers,
-    )
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    response = requests.post(
-        signed_url,
-        headers=signed_headers,
-        data=body,
-        timeout=30,
-    )
-    response_data = _json_response(response)
+    """2026-11：走番茄短剧通道 api3-normal-sinfonlinea + argus/ladon 签名。"""
+    device_id = _text(config.get("device_id"))
+    install_id = _text(config.get("install_id"))
+    if not device_id or not install_id:
+        raise HongguoPluginError("缺少红果 device_id/install_id 配置")
+    cdid = _text(config.get("cdid")) or str(uuid.uuid4())
+    cookie = _text(config.get("cookie")) or ("store-region=cn-bj; store-region-src=did; install_id=" + install_id)
+    query = urlencode({
+        "iid": install_id, "device_id": device_id, "aid": "1967", "app_name": "novelapp",
+        "version_code": "72132", "version_name": "7.2.1.32", "device_platform": "android",
+        "device_brand": "Xiaomi", "os_version": "13", "cdid": cdid,
+    }, quote_via=quote)
+    payload = json.dumps({
+        "video_id": str(video_id), "content_type": 1004,
+        "biz_param": {"detail_page_version": 0, "device_level": 3, "disable_digg_stat": False,
+                      "disable_video_relate_book": False, "from_video_id": "",
+                      "need_all_video_definition": True, "need_mp4_align": False, "source": 4,
+                      "use_os_player": False, "use_server_dns": False, "video_platform": 3},
+    }, separators=(",", ":")).encode("utf-8")
+    ts = int(time.time())
+    headers = {"User-Agent": _HG_SHORT_UA, "Content-Type": "application/json; charset=utf-8",
+               "Cookie": cookie}
+    headers.update(_hg_sign_headers(query, payload, ts, 1967))
+    response = requests.post(_HG_SHORT_API + "?" + query, headers=headers, data=payload,
+                             timeout=30, proxies=_hg_proxies())
+    if response.status_code != 200:
+        raise HongguoPluginError("video_model http %s" % response.status_code)
+    if not response.text:
+        raise HongguoPluginError("video_model 数据为空")
+    try:
+        response_data = response.json()
+    except ValueError as exc:
+        raise HongguoPluginError("上游响应不是 JSON") from exc
+    if str(response_data.get("code") or 0) != "0":
+        raise HongguoPluginError("video_model 数据为空")
     data = response_data.get("data") or {}
     if not isinstance(data, Mapping):
         raise HongguoPluginError("video_model 数据为空")
-    entry: Any = data.get(video_id)
-    if entry is None:
-        for value in data.values():
-            if isinstance(value, Mapping):
-                entry = value
-                break
-            if isinstance(value, list) and value and isinstance(value[0], Mapping):
-                entry = value[0]
-                break
-    if not isinstance(entry, Mapping):
-        entry = data
-    raw_model = entry.get("video_model") if isinstance(entry, Mapping) else None
-    if raw_model is None:
-        raw_model = data.get("video_model")
+    raw_model = data.get("video_model")
     if isinstance(raw_model, str):
         try:
             raw_model = json.loads(raw_model)
@@ -3607,6 +3956,7 @@ def _video_model(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_model, Mapping):
         raise HongguoPluginError("video_model 为空")
     return dict(raw_model)
+
 
 def _video_list_from_model(model: Mapping[str, Any]) -> Any:
     for key in ("video_list", "dynamic_video_list"):
@@ -4010,12 +4360,19 @@ class Spider(_BaseSpider):
     def __init__(self):
         self.device_id = str(random.randint(10**17, 10**18 - 1))
         self.install_id = str(random.randint(10**17, 10**18 - 1))
+        self._device_conf = {"device_id": self.device_id, "install_id": self.install_id}
 
     def _adopt_working_pair(self):
         pair = _working_device_pair()
         if pair is not None:
             self.device_id = pair["device_id"]
             self.install_id = pair["install_id"]
+            self._device_conf = dict(pair)
+            return
+        conf = _rotate_stream_device()
+        self.device_id = conf["device_id"]
+        self.install_id = conf["install_id"]
+        self._device_conf = dict(conf)
 
     def getName(self):
         return "红果短剧"
@@ -4048,6 +4405,37 @@ class Spider(_BaseSpider):
             _hg_cache_cleanup(False)
         except Exception:
             pass
+        # 中国出口代理（字节 API 对非中国 IP 返回空 body）。
+        # extend 支持 {"proxy": "http://host:port"} 或 {"proxyUrl": "..."} 两种键。
+        try:
+            _STREAM_STATE.pop("device", None)
+        except Exception:
+            pass
+        try:
+            conf = _hg_device_pair_load() or _rotate_stream_device()
+            with _STREAM_LOCK:
+                _STREAM_STATE["device"] = dict(conf)
+            # 同步到实例，供 playerContent/_warm_session 使用（避免用 __init__ 的随机对）。
+            self._device_conf = dict(conf)
+            self.device_id = str(conf.get("device_id", ""))
+            self.install_id = str(conf.get("install_id", ""))
+        except Exception:
+            pass
+        try:
+            proxy = ""
+            if extend:
+                if isinstance(extend, str):
+                    text = extend.strip()
+                    if text.startswith("{"):
+                        cfg = json.loads(text)
+                        proxy = cfg.get("proxy") or cfg.get("proxyUrl") or ""
+                    else:
+                        proxy = text
+                elif isinstance(extend, Mapping):
+                    proxy = extend.get("proxy") or extend.get("proxyUrl") or ""
+            _hg_set_proxy(proxy)
+        except Exception:
+            _hg_set_proxy("")
         return None
 
     def destroy(self):
@@ -4201,10 +4589,7 @@ class Spider(_BaseSpider):
         # 才建会话，响应头会被拖延到读超时。这里先异步预热会话，让播放器连接时命中缓存。
         def _warm_session():
             try:
-                _stream_session(vid, {
-                    "device_id": self.device_id or "",
-                    "install_id": self.install_id or "",
-                }, q)
+                _stream_session(vid, dict(self._device_conf), q)
             except Exception:
                 pass
         try:
@@ -4293,10 +4678,11 @@ class Spider(_BaseSpider):
             return [400, "text/plain; charset=utf-8", b"missing vid"]
 
         try:
-            cfg = {
-                "device_id": str(param.get("did") or self.device_id or ""),
-                "install_id": str(param.get("iid") or self.install_id or ""),
-            }
+            cfg = dict(self._device_conf)
+            if param.get("did"):
+                cfg["device_id"] = str(param.get("did"))
+            if param.get("iid"):
+                cfg["install_id"] = str(param.get("iid"))
             user_q = str(param.get("q") or param.get("quality") or "").strip()
             # 有原生 AES：优先 1080；纯 Python AES 很慢：先 720 保证能播，再尝试更高
             if user_q:
@@ -4333,7 +4719,8 @@ class Spider(_BaseSpider):
                     if not _is_empty_model_error(err) or _round >= 3:
                         raise
                     pair = _rotate_stream_device()
-                    cfg = {"device_id": pair["device_id"], "install_id": pair["install_id"]}
+                    cfg = dict(pair)
+                    self._device_conf = dict(pair)
                     self.device_id = pair["device_id"]
                     self.install_id = pair["install_id"]
                     continue
@@ -4363,12 +4750,6 @@ class Spider(_BaseSpider):
                     if not url or not spade:
                         last_err = "missing url/spade q=%s" % wanted
                         continue
-                    try:
-                        key_seed = _key_seed_from_model(model)
-                        if key_seed:
-                            url = _decrypt_spade_url(url, key_seed)
-                    except Exception:
-                        pass
 
                     # 下载超时：纯 AES 环境更短，避免壳端空等后失败
                     dl_timeout = 150 if _aes_is_fast() else 90

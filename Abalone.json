@@ -36,10 +36,25 @@
       "ext": ""
     },
     {
-      "key": "local_[Aure][剧¹⁸]黄果短剧_竞速",
-      "name": "[Aure][剧¹⁸]黄果短剧_竞速ᵖʸ",
+      "key": "local_[Aure][影¹⁸]Javrate",
+      "name": "[Aure][影¹⁸]Javrateᵖʸ",
       "type": 3,
-      "api": "./File/py/Abalone/[Aure][剧¹⁸]黄果短剧_竞速.py",
+      "api": "./File/py/Abalone/[Aure][影¹⁸]Javrate.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_krx18",
+      "name": "krx18ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/krx18.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -921,6 +936,21 @@
       "ext": ""
     },
     {
+      "key": "local_taiav",
+      "name": "taiavᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/taiav.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
       "key": "local_[影¹⁸]EbonyGalore",
       "name": "[影¹⁸]EbonyGaloreᵖʸ",
       "type": 3,
@@ -1000,6 +1030,21 @@
       "name": "[Aure][影¹⁸]小汤圆视频ᵖʸ",
       "type": 3,
       "api": "./File/py/Abalone/[Aure][影¹⁸]小汤圆视频.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_718吃瓜",
+      "name": "718吃瓜ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/718吃瓜.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -1105,6 +1150,156 @@
       "name": "[Aure][影¹⁸]搜搜啪ᵖʸ",
       "type": 3,
       "api": "./File/py/Abalone/[Aure][影¹⁸]搜搜啪.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][剧¹⁸]AiPorn",
+      "name": "[Aure][剧¹⁸]AiPornᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][剧¹⁸]AiPorn.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][剧¹⁸]AI小视频",
+      "name": "[Aure][剧¹⁸]AI小视频ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][剧¹⁸]AI小视频.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][剧¹⁸]Ai Hi",
+      "name": "[Aure][剧¹⁸]Ai Hiᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][剧¹⁸]Ai Hi.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]AVToday",
+      "name": "[Aure][影¹⁸]AVTodayᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]AVToday.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]AVHWA",
+      "name": "[Aure][影¹⁸]AVHWAᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]AVHWA.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]看裤X",
+      "name": "[Aure][影¹⁸]看裤Xᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]看裤X.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]8x8x",
+      "name": "[Aure][影¹⁸]8x8xᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]8x8x.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]Qinav",
+      "name": "[Aure][影¹⁸]Qinavᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]Qinav.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][剧¹⁸]蓝果短剧",
+      "name": "[Aure][剧¹⁸]蓝果短剧ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][剧¹⁸]蓝果短剧.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "order_num": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      },
+      "ext": ""
+    },
+    {
+      "key": "local_[Aure][影¹⁸]尤物百科",
+      "name": "[Aure][影¹⁸]尤物百科ᵖʸ",
+      "type": 3,
+      "api": "./File/py/Abalone/[Aure][影¹⁸]尤物百科.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 1,
@@ -1371,6 +1566,21 @@
       }
     },
     {
+      "key": "Javrate",
+      "name": "[jar]Javrate",
+      "type": 3,
+      "api": "csp_Javrate",
+      "jar": "./jar/Javrate.jar",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+      "changeable": 0,
+      "style": {
+        "type": "rect",
+        "ratio": 1.755
+      }
+    },
+    {
       "key": "missav",
       "name": "[jar]Missav",
       "type": 3,
@@ -1466,35 +1676,6 @@
       "url": "https://gitee.com/sji820/des/raw/master/0.jpg",
       "epg": "http://diyp5.112114.xyz/?ch={name}&date={date}",
       "logo": "https://epg.112114.xyz/logo/{name}.png"
-    },
-    {
-      "name": "❅黄色",
-      "url": "https://down.nigx.cn/mpimg.cn/down.php/25da10b0cb7b90d422ae22852bd7d414.txt",
-      "header": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        "Referer": "",
-        "cookie": ""
-      }
-    },
-    {
-      "name": "❅日本",
-      "url": "https://down.nigx.cn/raw.githubusercontent.com/luongz/iptv-jp/refs/heads/main/jp_clean.m3u",
-      "header": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        "Referer": "",
-        "cookie": ""
-      }
-    },
-    {
-      "name": "❅日本1",
-      "url": "https://down.nigx.cn/raw.githubusercontent.com/luongz/iptv-jp/refs/heads/main/jp.m3u",
-      "header": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        "Referer": "",
-        "cookie": ""
-      },
-      "epg": "http://diyp5.112114.xyz/?ch={name}&date={date}",
-      "logo": "http://diyp5.112114.xyz/{name}.png"
     }
   ]
 }

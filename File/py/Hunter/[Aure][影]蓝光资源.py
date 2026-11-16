@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# [蓝光资源  更新于:2026-11-15 06:20]
 """
 FongMi Type3 Python Spider — 蓝光资源 (lgzyz.xyz)
 依据 Quss v2.4 规范 (5.8.4/5.8.5+ 双兼容)
@@ -272,7 +273,6 @@ class Spider(BaseSpider):
         if not data or not isinstance(data.get("class"), list):
             return classes
         raw = data["class"]
-        parent_ids = {c.get("type_pid", 0) for c in raw if c.get("type_pid", 0) != 0}
         seen = set()
         for c in raw:
             tid = c.get("type_id")
@@ -280,14 +280,31 @@ class Spider(BaseSpider):
             name = (c.get("type_name") or "").strip()
             if not tid or not name:
                 continue
-            # 去掉"有子分类的父分类"(站内导航只列叶子), 保留无子父类(电影解说/预告片)
-            if pid == 0 and tid in parent_ids:
+            if pid != 0:
                 continue
             if tid in seen:
                 continue
             seen.add(tid)
             classes.append({"type_id": str(tid), "type_name": name})
         return classes
+
+    def _filters(self, classes):
+        data = self._api({"ac": "list"})
+        filters = {}
+        if not data or not isinstance(data.get("class"), list):
+            return filters
+        subs = {}
+        for c in data["class"]:
+            pid = c.get("type_pid", 0)
+            if pid != 0:
+                subs.setdefault(str(pid), []).append((str(c["type_id"]), (c.get("type_name") or "").strip()))
+        for c in classes:
+            tid = c.get("type_id") if isinstance(c, dict) else c[0]
+            children = subs.get(str(tid), [])
+            if children:
+                filters[str(tid)] = [{"key": "type", "name": "类型", "init": "all",
+                                      "value": [{"n": "全部", "v": "all"}] + [{"n": n, "v": t} for t, n in children]}]
+        return filters
 
     def _vod(self, it):
         pic = it.get("vod_pic") or ""
@@ -309,7 +326,7 @@ class Spider(BaseSpider):
         classes = self._classes()
         result = {"class": classes}
         if filter:
-            result["filters"] = {}
+            result["filters"] = self._filters(classes)
         items = []
         # 首页推荐: 第一个叶子分类第一页(带封面)
         if classes:
@@ -327,7 +344,11 @@ class Spider(BaseSpider):
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = self._int(pg, 1)
-        d = self._api({"ac": "detail", "t": str(tid), "pg": str(pg)})
+        extend = extend or {}
+        t = extend.get("type")
+        if not t or t == "all":
+            t = tid
+        d = self._api({"ac": "detail", "t": str(t), "pg": str(pg)})
         items = self._page_items(d, pg)
         pagecount = 1
         if d:
@@ -440,6 +461,9 @@ class Spider(BaseSpider):
                         "header": play_headers,
                     }
                 # 取流失败回退: 交 FongMi 配置的解析器处理 (参考源行为)
+                # 失败也短缓存 180s, 避免用户反复点击 -> 反复 POST boom.php -> 更快耗尽每日限额
+                with self._lock:
+                    self._resolve_cache[raw] = ("", time.time() + 180)
                 diag = self._diag
                 self._diag = {}
                 return {
@@ -471,7 +495,7 @@ class Spider(BaseSpider):
             if target_url in self._resolve_cache:
                 cache_url, exp = self._resolve_cache[target_url]
                 if now < exp:
-                    return cache_url
+                    return cache_url  # 可能为 "" (失败短缓存, 避免反复点击耗尽每日限额)
 
         page_url = "%s?url=%s" % (self.parse_host, urllib.parse.quote(target_url, safe=""))
         page = self._req(page_url, headers={"Referer": "%s/" % self.demo_host}, cookie=True, timeout=10)

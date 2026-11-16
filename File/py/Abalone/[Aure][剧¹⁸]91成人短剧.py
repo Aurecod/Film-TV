@@ -164,8 +164,8 @@ class Spider(BaseSpider):
         tid = str(tid or "")
         if tid.startswith("tag/") or tid.startswith("actor/") or tid.startswith("director/"):
             kw = unquote(tid.split("/", 1)[1])
-            items = self._fetch_search(kw)
-            return self._page_items(items, pg)
+            items, pc = self._fetch_search(kw, pg)
+            return self._page_items(items, pg, pc)
         items, pc = self._fetch_list(tid, pg)
         return self._page_items(items, pg, pc)
 
@@ -179,14 +179,14 @@ class Spider(BaseSpider):
 
     def searchContent(self, key, quick, pg="1"):
         pg = self._int(pg, 1)
-        items = self._fetch_search(str(key or "").strip())
-        return self._page_items(items, pg)
+        items, pc = self._fetch_search(str(key or "").strip(), pg)
+        return self._page_items(items, pg, pc)
 
     def playerContent(self, flag, id, vipFlags):
         url = self._fetch_play(str(id or ""))
         if not url:
             return {"parse": 0, "msg": "无法获取播放地址"}
-        return {"parse": 0, "jx": 0, "url": url, "header": {}}
+        return {"parse": 0, "jx": 0, "url": url, "header": {"User-Agent": UA, "Referer": self.host.rstrip("/") + "/"}}
 
     def liveContent(self, url):
         return "[]"
@@ -210,40 +210,48 @@ class Spider(BaseSpider):
                 pc = int(m.group(1))
         return items, pc
 
-    def _fetch_search(self, kw):
-        url = self.host.rstrip("/") + "/search/?q=" + quote(str(kw or "").strip())
+    def _fetch_search(self, kw, pg=1):
+        pg = max(1, self._int(pg, 1))
+        kw = quote(str(kw or "").strip(), safe="")
+        base = self.host.rstrip("/") + "/search/" + kw
+        url = base + "/" if pg <= 1 else base + "/" + str(pg) + "/"
         html = self._get_html(url)
-        return self._parse_cards(html)
+        items = self._parse_cards(html)
+        pc = 0
+        if html:
+            m = re.search(r'data-pages="(\d+)"', html) or re.search(r'pages="(\d+)"', html)
+            if m:
+                pc = int(m.group(1))
+        return items, pc
 
     def _detail(self, vid):
-        url = self.host.rstrip("/") + "/" + str(vid).lstrip("/")
+        vid = str(vid or "").strip("/")
+        url = self.host.rstrip("/") + "/" + vid + "/"
         html = self._get_html(url)
         if not html:
             return {"list": [], "msg": "未找到此影片"}
-        data = self._parse_detail(html, str(vid))
+        data = self._parse_detail(html, vid)
         if not data:
             return {"list": [], "msg": "未找到此影片"}
+        vid_id = self._extract_id(vid)
         eps = data.get("eps") or []
         play_parts = []
-        for i, (label, rel) in enumerate(eps, 1):
-            abs_url = self._abs_url(rel)
-            if not abs_url:
-                continue
-            name = "第%s集" % (label if re.fullmatch(r"\d+", str(label)) else str(i))
-            name = self._safe_label(name)
-            play_parts.append("%s$%s" % (name, abs_url))
-        if not play_parts:
-            url0 = self._abs_url(str(data.get("url") or ""))
-            if url0:
-                play_parts.append("正片$%s" % url0)
+        if eps:
+            for i, (label, rel) in enumerate(eps, 1):
+                n = self._ep_num(rel) or i
+                name = "第%s集" % (label if re.fullmatch(r"\d+", str(label)) else str(i))
+                name = self._safe_label(name)
+                play_parts.append("%s$%s|%s" % (name, vid_id, n))
+        else:
+            play_parts.append("正片$%s|0" % vid_id)
         tags = data.get("tags") or []
         tag_bb = "".join(self._clickable("tag", t) for t in tags)
         content = data.get("desc") or ""
         if tag_bb:
             content = "标签：" + tag_bb + ("\n\n" + content if content else "")
         vod = {
-            "vod_id": str(vid),
-            "vod_name": data.get("name") or str(vid),
+            "vod_id": vid,
+            "vod_name": data.get("name") or vid,
             "vod_pic": self._pic_url(data.get("pic") or ""),
             "type_name": data.get("category") or "",
             "vod_year": str(data.get("year") or ""),
@@ -301,25 +309,52 @@ class Spider(BaseSpider):
             "eps": eps,
         }
 
-    def _fetch_play(self, url):
-        if not url:
+    def _fetch_play(self, token):
+        # token 形如 "<vid>|<n>"；n=0 表示单集视频（无剧集端点）。
+        if not token:
             return ""
-        if not url.startswith("http"):
-            url = self.host.rstrip("/") + "/" + url.lstrip("/")
-        html = self._get_html(url)
-        if not html:
+        token = str(token).strip()
+        vid, n = self._split_token(token)
+        if not vid:
             return ""
-        for m in re.finditer(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html, re.S):
-            try:
-                d = json.loads(m.group(1))
-            except Exception:
-                continue
-            if isinstance(d, dict) and "current" in d:
-                cur = d.get("current") or {}
-                src = cur.get("src") or ""
-                if src:
-                    return str(src)
-        return ""
+        if n and n != "0":
+            api = "%s/api/videos/%s/episodes/%s/playback" % (self.host.rstrip("/"), vid, n)
+        else:
+            api = "%s/api/videos/%s/playback" % (self.host.rstrip("/"), vid)
+        resp = self._req_post(api, "{}")
+        if not resp:
+            return ""
+        txt = resp.get("content") or ""
+        if not txt:
+            return ""
+        try:
+            j = json.loads(txt)
+        except Exception:
+            return ""
+        data = j.get("data") or {}
+        streams = data.get("streams") or {}
+        url = streams.get("main") or streams.get("hevc") or ""
+        return str(url)
+
+    @staticmethod
+    def _split_token(token):
+        token = str(token or "")
+        if "|" in token:
+            parts = token.split("|", 1)
+            return parts[0].strip(), parts[1].strip()
+        return token.strip(), "0"
+
+    @staticmethod
+    def _extract_id(slug):
+        slug = str(slug or "").strip("/").split("/")[-1]
+        m = re.match(r"(\d+)", slug)
+        return m.group(1) if m else slug
+
+    @staticmethod
+    def _ep_num(href):
+        href = str(href or "").rstrip("/")
+        m = re.search(r"/(\d+)$", href)
+        return int(m.group(1)) if m else 0
 
     def _parse_cards(self, html):
         items = []
@@ -329,6 +364,8 @@ class Spider(BaseSpider):
             href, inner = m.group(1), m.group(2)
             vid = href.strip("/")
             if not vid or "/" not in vid:
+                continue
+            if not re.match(r"^(duanju|manju|zhenrenju|shipin)/", vid):
                 continue
             img = re.search(r'data-src="([^"]+)"', inner)
             t = re.search(r"<h3>([^<]+)</h3>", inner)
@@ -407,6 +444,25 @@ class Spider(BaseSpider):
             except Exception:
                 return {}
         return self._req_urllib(url, timeout)
+
+    def _req_post(self, url, body="{}", timeout=15000):
+        net = getattr(self, "net", None)
+        if net is not None:
+            try:
+                opts = {"method": "post", "body": body, "headers": {
+                    "Content-Type": "application/json", "User-Agent": UA}, "timeout": timeout}
+                return net.req(url, opts) or {}
+            except Exception:
+                pass
+        try:
+            req = urllib.request.Request(
+                url, data=body.encode("utf-8"), method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": UA, "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=timeout / 1000.0) as resp:
+                return {"code": resp.getcode() or 0, "content": resp.read().decode("utf-8", "replace"),
+                        "headers": dict(resp.headers), "error": None}
+        except Exception as e:
+            return {"code": 0, "content": "", "headers": {}, "error": str(e)}
 
     def _req_urllib(self, url, timeout=15000):
         try:
