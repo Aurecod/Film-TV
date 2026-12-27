@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# [JAVDAY¹⁸  更新于:2026-10-31 13:23]
+# [JAVDAY¹⁸  更新于:2026-12-23 域名修复]
 import sys
 import json
 import re
@@ -44,7 +44,7 @@ except Exception:
                 return []
 
 NAME = "JAVDAY"
-HOSTS = ["https://javday.app"]
+HOSTS = ["https://www.javday.one", "https://javday.app", "https://javday.net"]
 UA = ("Mozilla/5.0 (Linux; Android 13; Pixel) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
 PAGE_SIZE = 24

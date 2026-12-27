@@ -2279,3 +2279,891 @@ class Spider(Spider):
             self.session.close()
         except Exception:
             pass
+# ========================= 兼容性修复块（首页候选 / lockup 解析 / 相关推荐） =========================
+
+_HOME_FEED_SEEDS = (
+    "@YouTube/videos",
+    "@MrBeast/videos",
+    "@PewDiePie/videos",
+    "@MarkRober/videos",
+    "@YouTube",
+)
+
+
+def _home_feed_urls():
+    return [f"https://www.youtube.com/{seed}" for seed in _HOME_FEED_SEEDS]
+
+
+def _parse_lockup_items(self, data, limit=30):
+    videos = []
+    seen = set()
+
+    def scan(obj):
+        if len(videos) >= limit:
+            return
+        if isinstance(obj, dict):
+            if 'lockupViewModel' in obj:
+                item = self._parse_lockup_video(obj['lockupViewModel'])
+                if item and item['vod_id'] not in seen:
+                    seen.add(item['vod_id'])
+                    videos.append(item)
+            for value in obj.values():
+                scan(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                scan(value)
+
+    scan(data)
+    return videos[:limit]
+
+
+Spider._parse_lockup_items = _parse_lockup_items
+
+
+def _extract_home_videos_new(self, data, limit=30):
+    videos = self._parse_lockup_items(data, limit)
+    if videos:
+        return videos
+    return self._extract_videos_from_api(data, limit)
+
+
+Spider._extract_home_videos = _extract_home_videos_new
+
+
+def _fetch_home_feed_videos(self, limit=30):
+    for url in _home_feed_urls():
+        try:
+            page = self.session.get(url, timeout=60).text
+        except Exception:
+            continue
+        if not page:
+            continue
+        data = self.yt_video._extract_json_after(page, 'ytInitialData') or {}
+        if not data:
+            continue
+        videos = self._parse_lockup_items(data, limit)
+        if videos:
+            return videos
+    return []
+
+
+Spider._fetch_home_feed_videos = _fetch_home_feed_videos
+
+
+def _extract_related_from_page(self, page, video_id=None, limit=20):
+    data = self.yt_video._extract_json_after(page or '', 'ytInitialData') or {}
+    if not data:
+        return []
+    videos = self._parse_lockup_items(data, limit)
+    if not videos:
+        videos = self._extract_videos_from_api(data, limit)
+    if video_id:
+        videos = [v for v in videos if v.get('vod_id') != video_id]
+    return videos[:limit]
+
+
+Spider._extract_related_from_page = _extract_related_from_page
+
+
+def _category_login_new(self, page):
+    page = max(1, int(page or 1))
+    try:
+        videos = self._fetch_home_feed_videos(30)
+        if not videos:
+            url = 'https://www.youtube.com/'
+            html_str = self.session.get(url, timeout=60).text
+            data = self.yt_video._extract_json_after(html_str, 'ytInitialData') or {}
+            videos = self._extract_home_videos(data, 30)
+        return {
+            'list': videos,
+            'page': page,
+            'pagecount': page + 1 if len(videos) >= 30 else page,
+            'limit': len(videos),
+            'total': len(videos),
+        }
+    except Exception:
+        return {'list': [], 'page': page, 'pagecount': page, 'limit': 0, 'total': 0}
+
+
+Spider._category_login = _category_login_new
+
+
+def _extract_videos_fixed_new(self, html_str, limit=30):
+    data = self.yt_video._extract_json_after(html_str, 'ytInitialData')
+    if not data:
+        return []
+    return self._extract_home_videos(data, limit)
+
+
+Spider._extract_videos_fixed = _extract_videos_fixed_new
+
+# ========================= 修复块结束 =========================# ========================= 二次修复（直播线路 / 416 透传 / 详情提速 / 首页兜底） =========================
+
+_CAT_ORDER = ('电影', '直播', '音乐', 'HDR', '免费', '短剧', '动画片')
+
+
+def _build_home_videos(self):
+    """首页：频道页精选 → 订阅/历史 → 首页推荐，逐个回退"""
+    for _ in range(2):
+        try:
+            videos = self._fetch_home_feed_videos(30)
+            if videos:
+                return videos
+        except Exception:
+            pass
+    for url in ('https://www.youtube.com/feed/subscriptions',
+                'https://www.youtube.com/feed/history'):
+        try:
+            page = self.session.get(url, timeout=60).text
+            data = self.yt_video._extract_json_after(page, 'ytInitialData') or {}
+            videos = self._extract_home_videos(data, 30) if data else []
+            if videos:
+                return videos
+        except Exception:
+            continue
+    return []
+
+
+Spider._build_home_videos = _build_home_videos
+
+
+def _empty_categories(self):
+    """任一分类都取不到内容时，用精选频道兜底，避免整个源一片空白"""
+    out = []
+    try:
+        base = self._build_home_videos()
+    except Exception:
+        base = []
+    if not base:
+        return out
+    for idx, name in enumerate(_CAT_ORDER):
+        part = base[idx * 3:(idx + 1) * 3] or base[:6]
+        if not part:
+            continue
+        out.append({
+            'type_id': name,
+            'type_name': name,
+            'videos': [dict(v) for v in part],
+        })
+    return out
+
+
+Spider._empty_categories = _empty_categories
+
+
+def _category_login(self, page):
+    page = max(1, int(page or 1))
+    try:
+        videos = self._build_home_videos()
+        return {
+            'list': videos,
+            'page': page,
+            'pagecount': page + 1 if len(videos) >= 30 else page,
+            'limit': len(videos),
+            'total': len(videos),
+        }
+    except Exception:
+        return {'list': [], 'page': page, 'pagecount': page, 'limit': 0, 'total': 0}
+
+
+Spider._category_login = _category_login
+
+
+def _has_super_quality(self, video_id):
+    try:
+        data = self.yt_video.extract(video_id)
+    except Exception:
+        return False
+    for f in (data.get('formats') or []):
+        if f.get('vcodec') == 'none':
+            continue
+        if int(f.get('height') or 0) >= 1300 or f.get('ext') == 'webm':
+            return True
+    return False
+
+
+Spider._has_super_quality = _has_super_quality
+
+
+def detailContent(self, did):
+    if isinstance(did, str):
+        did = [did]
+    if not did or not did[0]:
+        return {'list': []}
+    video_id = did[0]
+
+    title = video_id
+    status = '视频'
+    is_live = False
+    has_super = False
+    page = ''
+
+    try:
+        page = self.session.get(f'https://www.youtube.com/watch?v={video_id}', timeout=90).text
+    except Exception:
+        page = ''
+
+    if page:
+        try:
+            cfg = self.yt_video._extract_ytcfg(page) or {}
+            self._auto_save_visitor_data(cfg)
+        except Exception:
+            pass
+        try:
+            text = self.yt_video._search(r'<meta name="title" content="([^"]*)"', page)
+            if not text:
+                text = self.yt_video._search(r'"title":"([^"]{1,200})"', page)
+            if text:
+                title = html.unescape(text)
+        except Exception:
+            pass
+        try:
+            if '"isLiveContent":true' in page or 'source/yt_live_broadcast' in page:
+                is_live = True
+        except Exception:
+            pass
+
+    try:
+        data = self.yt_video.extract(video_id)
+        title = data.get('title') or title
+        if data.get('is_live'):
+            is_live = True
+        if not is_live:
+            has_super = any(
+                (f.get('vcodec') != 'none' and
+                 (int(f.get('height') or 0) >= 1300 or f.get('ext') == 'webm'))
+                for f in (data.get('formats') or [])
+            )
+        if not is_live:
+            status = '视频'
+    except Exception:
+        if not is_live:
+            try:
+                has_super = self._has_super_quality(video_id)
+            except Exception:
+                has_super = False
+        status = '视频'
+
+    related = []
+    if page:
+        try:
+            related = self._extract_related_from_page(page, video_id, 18)
+        except Exception:
+            related = []
+    if not related:
+        try:
+            related = self._fetch_home_feed_videos(12)
+        except Exception:
+            related = []
+    related = [v for v in related if v.get('vod_id') != video_id][:12]
+
+    safe_title = self._safe_title(title)
+    play_sources = []
+    play_urls = []
+
+    if is_live:
+        play_sources.append('直播')
+        play_urls.append(f'{safe_title}${video_id}@{Const.QUALITY_LIVE}')
+    else:
+        status = '视频'
+        if has_super:
+            play_sources.append('极客VP')
+            play_urls.append(f'{safe_title}${video_id}@{Const.QUALITY_SUPER}')
+        play_sources.append('万能MP')
+        play_urls.append(f'{safe_title}${video_id}@{Const.QUALITY_NORMAL}')
+
+    if related:
+        play_sources.append('相关推荐')
+        play_urls.append('#'.join(
+            f"{self._safe_title(v['vod_name'])}${v['vod_id']}@{Const.QUALITY_NORMAL}"
+            for v in related
+        ))
+
+    vod = {
+        'vod_id': video_id,
+        'vod_name': title,
+        'vod_pic': f'https://i.ytimg.com/vi/{video_id}/hqdefault.jpg',
+        'vod_remarks': '直播中' if is_live else status,
+        'vod_play_from': '$$$'.join(play_sources),
+        'vod_play_url': '$$$'.join(play_urls),
+    }
+    return {'list': [vod]}
+
+
+Spider.detailContent = detailContent
+
+# ========================= 二次修复结束 =========================# ========================= 三次修复（直播线路 / 代理 416 透传 / 分类兜底） =========================
+
+LIVE_FROM_NAME = '直播'
+
+
+def _live_mode(self, flag, pid):
+    raw = str(pid or '').split('$')[-1]
+    if '@' in raw:
+        _vid, tail = raw.rsplit('@', 1)
+        tail = tail.strip().lower()
+        if tail in (Const.QUALITY_LIVE, 'live', 'hls'):
+            return True
+    if str(flag or '').strip() == LIVE_FROM_NAME:
+        return True
+    return False
+
+
+Spider._live_mode = _live_mode
+
+
+def playerContent(self, flag, pid, vipFlags):
+    raw_pid = str(pid or '').split('$')[-1]
+    if '@' in raw_pid:
+        video_id, tail = raw_pid.rsplit('@', 1)
+    else:
+        video_id, tail = raw_pid, Const.QUALITY_SUPER
+    if self._live_mode(flag, pid):
+        return self._play_live(video_id)
+    return self._play_video(video_id, tail)
+
+
+Spider.playerContent = playerContent
+
+
+def _parse_media_range(self, params):
+    for key in ('range', 'Range', 'range_header', 'http_range', 'RangeHeader'):
+        value = params.get(key)
+        if value:
+            return str(value)
+    start = params.get('start')
+    if start is None:
+        start = params.get('range_start')
+    end = params.get('end')
+    if end is None:
+        end = params.get('range_end')
+    if start is not None:
+        return 'bytes=%s-%s' % (start, '' if end is None else end)
+    return ''
+
+
+Spider._parse_media_range = _parse_media_range
+
+
+def _http_get(self, url, headers=None, timeout=60):
+    req_headers = dict(self.header or {})
+    req_headers.update(headers or {})
+    import urllib.request as _u
+    req = _u.Request(url, headers=req_headers)
+    try:
+        return _u.urlopen(req, timeout=timeout)
+    except Exception:
+        return None
+
+
+Spider._http_get = _http_get
+
+
+def _proxy_media(self, params):
+    vid = params.get('vid')
+    quality = params.get('quality') or Const.QUALITY_SUPER
+    itag = params.get('itag')
+    track = params.get('track')
+    data = self.getCache('yt_%s_%s' % (vid, quality)) if vid else None
+    if not data:
+        return [404, 'text/plain', '媒体缓存不存在或已过期']
+
+    all_by_itag = data.get('all_by_itag') or {}
+    media_item = None
+    if itag and str(itag) in all_by_itag:
+        media_item = all_by_itag[str(itag)]
+    elif track == 'audio':
+        media_item = data.get('audio_item')
+    if not media_item:
+        media_item = next(iter(all_by_itag.values()), None)
+    if not media_item:
+        return [404, 'text/plain', '流不存在 (itag=%s)' % itag]
+
+    target_url = media_item.get('url')
+    if not target_url:
+        return [404, 'text/plain', '播放地址不存在']
+
+    headers = dict(self.header or {})
+    headers.update(media_item.get('headers') or {})
+    range_header = self._parse_media_range(params)
+    if range_header:
+        headers['Range'] = range_header
+
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        resp = self._http_get(target_url, headers, timeout=90)
+        if resp is None:
+            if attempt < max_retries:
+                time.sleep(1)
+                continue
+            return [502, 'text/plain', '代理媒体失败: 无法连接']
+        status = getattr(resp, 'status', getattr(resp, 'code', 200)) or 200
+        resp_headers = resp.headers
+        content_type = (resp_headers.get('content-type') if resp_headers else '') or 'application/octet-stream'
+
+        if status in (403, 404) and attempt < max_retries and vid:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                fresh = self.yt_video.extract(vid)
+                for f in (fresh.get('formats') or []):
+                    if str(f.get('itag')) == str(itag) and f.get('url'):
+                        media_item = dict(f)
+                        all_by_itag[str(itag)] = media_item
+                        data['all_by_itag'] = all_by_itag
+                        self.setCache('yt_%s_%s' % (vid, quality), data, ttl=Const.MPD_CACHE_TTL)
+                        target_url = media_item['url']
+                        headers = dict(self.header or {})
+                        headers.update(media_item.get('headers') or {})
+                        if range_header:
+                            headers['Range'] = range_header
+                        break
+                else:
+                    time.sleep(1)
+                    continue
+                continue
+            except Exception:
+                time.sleep(1)
+                continue
+
+        try:
+            body = resp.read()
+        except Exception:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if attempt < max_retries:
+                time.sleep(1)
+                continue
+            return [502, 'text/plain', '代理媒体读取失败']
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+        out_headers = {
+            'Content-Type': content_type,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-cache',
+        }
+        out_status = status
+        if status == 200 and range_header:
+            parsed = self._split_range(range_header)
+            if parsed:
+                req_start, req_end = parsed
+                full_len = len(body)
+                if req_start >= full_len:
+                    return [416, 'text/plain', b'',
+                            {'Content-Type': 'text/plain', 'Content-Range': 'bytes */%d' % full_len}]
+                end_pos = req_end + 1 if req_end is not None else full_len
+                body = body[req_start:min(end_pos, full_len)]
+                out_status = 206
+                out_headers['Content-Range'] = 'bytes %d-%d/%d' % (
+                    req_start, req_start + len(body) - 1, full_len)
+        elif status == 200 and not range_header:
+            pass
+
+        content_range = resp_headers.get('content-range') if resp_headers else None
+        if content_range and 'Content-Range' not in out_headers:
+            out_headers['Content-Range'] = content_range
+        out_headers['Content-Length'] = str(len(body))
+        return [out_status, content_type, body, out_headers]
+
+    return [502, 'text/plain', '代理媒体失败']
+
+
+Spider._proxy_media = _proxy_media
+
+
+def _split_range(value):
+    text = str(value or '').strip()
+    if not text.lower().startswith('bytes='):
+        return None
+    spec = text[6:].split(',')[0].strip()
+    if '-' not in spec:
+        return None
+    start_str, end_str = spec.split('-', 1)
+    try:
+        req_start = int(start_str) if start_str.strip() else 0
+    except Exception:
+        return None
+    try:
+        req_end = int(end_str) if end_str.strip() else None
+    except Exception:
+        req_end = None
+    return (req_start, req_end)
+
+
+Spider._split_range = _split_range
+
+
+def _proxy_single(self, params):
+    vid = params.get('vid')
+    data = self.getCache('yt_single_%s' % vid) if vid else None
+    if not data:
+        return [404, 'text/plain', '播放缓存已过期或不存在']
+    target_url = data.get('url')
+    if not target_url:
+        return [404, 'text/plain', '播放地址不存在']
+    headers = dict(data.get('headers') or self.header or {})
+    range_header = self._parse_media_range(params)
+    if range_header:
+        headers['Range'] = range_header
+    resp = self._http_get(target_url, headers, timeout=120)
+    if resp is None:
+        return [502, 'text/plain', '代理播放失败: 无法连接']
+    try:
+        status = getattr(resp, 'status', getattr(resp, 'code', 200)) or 200
+        content_type = (resp.headers.get('content-type') if resp.headers else '') or 'video/mp4'
+        body = resp.read()
+    except Exception:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        return [502, 'text/plain', '代理播放失败']
+    try:
+        resp.close()
+    except Exception:
+        pass
+    out_headers = {
+        'Content-Type': content_type,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+        'Content-Length': str(len(body)),
+    }
+    if status == 200 and range_header:
+        parsed = self._split_range(range_header)
+        if parsed:
+            req_start, req_end = parsed
+            full_len = len(body)
+            if req_start >= full_len:
+                return [416, 'text/plain', b'',
+                        {'Content-Type': 'text/plain', 'Content-Range': 'bytes */%d' % full_len}]
+            end_pos = req_end + 1 if req_end is not None else full_len
+            body = body[req_start:min(end_pos, full_len)]
+            status = 206
+            out_headers['Content-Range'] = 'bytes %d-%d/%d' % (
+                req_start, req_start + len(body) - 1, full_len)
+            out_headers['Content-Length'] = str(len(body))
+    return [status, content_type, body, out_headers]
+
+
+Spider._proxy_single = _proxy_single
+
+
+def categoryContent(self, cid, page, filter, ext):
+    page = max(1, int(page or 1))
+    filters = ext if isinstance(ext, dict) else {}
+
+    videos = []
+    try:
+        if cid == Const.CAT_LOGIN:
+            videos = self._build_home_videos()
+        elif self._is_live_category(cid):
+            keyword = self._build_live_keyword(cid, filters)
+            videos, _has_more = self._search_live_page(keyword, page)
+        else:
+            keyword = self._build_video_keyword(cid, filters)
+            videos, _has_more = self._search_video_page(keyword, page)
+    except Exception:
+        videos = []
+
+    if not videos:
+        for group in self._empty_categories():
+            if group.get('type_id') == cid:
+                videos = group.get('videos') or []
+                break
+
+    return {
+        'list': videos,
+        'page': page,
+        'pagecount': page + 1 if len(videos) > 20 else page,
+        'limit': len(videos),
+        'total': len(videos),
+    }
+
+
+Spider.categoryContent = categoryContent
+
+# ========================= 三次修复结束 =========================# ========================= 四次修复（HTTPError 透传 / 越界 416） =========================
+
+def _http_get(self, url, headers=None, timeout=60):
+    req_headers = dict(self.header or {})
+    req_headers.update(headers or {})
+    import urllib.request as _u, urllib.error as _ue
+    req = _u.Request(url, headers=req_headers)
+    try:
+        return _u.urlopen(req, timeout=timeout)
+    except _ue.HTTPError as e:
+        class _ErrResp(object):
+            status = int(e.code or 0)
+            headers = e.headers
+
+            def __init__(self):
+                self._body = None
+
+            def read(self, *a):
+                if self._body is None:
+                    try:
+                        self._body = e.read()
+                    except Exception:
+                        self._body = b''
+                return self._body
+
+            def close(self):
+                pass
+        return _ErrResp()
+    except Exception:
+        return None
+
+
+Spider._http_get = _http_get
+
+
+def _proxy_media(self, params):
+    vid = params.get('vid')
+    quality = params.get('quality') or Const.QUALITY_SUPER
+    itag = params.get('itag')
+    track = params.get('track')
+    data = self.getCache('yt_%s_%s' % (vid, quality)) if vid else None
+    if not data:
+        return [404, 'text/plain', '媒体缓存不存在或已过期']
+
+    all_by_itag = data.get('all_by_itag') or {}
+    media_item = None
+    if itag and str(itag) in all_by_itag:
+        media_item = all_by_itag[str(itag)]
+    elif track == 'audio':
+        media_item = data.get('audio_item')
+    if not media_item:
+        media_item = next(iter(all_by_itag.values()), None)
+    if not media_item:
+        return [404, 'text/plain', '流不存在 (itag=%s)' % itag]
+
+    target_url = media_item.get('url')
+    if not target_url:
+        return [404, 'text/plain', '播放地址不存在']
+
+    headers = dict(self.header or {})
+    headers.update(media_item.get('headers') or {})
+    range_header = self._parse_media_range(params)
+    if range_header:
+        headers['Range'] = range_header
+
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        resp = self._http_get(target_url, headers, timeout=90)
+        if resp is None:
+            if attempt < max_retries:
+                time.sleep(1)
+                continue
+            return [502, 'text/plain', '代理媒体失败: 无法连接']
+        status = getattr(resp, 'status', getattr(resp, 'code', 200)) or 200
+        resp_headers = getattr(resp, 'headers', None)
+        content_type = (resp_headers.get('content-type') if resp_headers else '') or 'application/octet-stream'
+
+        if status in (403, 404) and attempt < max_retries and vid:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                fresh = self.yt_video.extract(vid)
+                replaced = False
+                for f in (fresh.get('formats') or []):
+                    if str(f.get('itag')) == str(itag) and f.get('url'):
+                        media_item = dict(f)
+                        all_by_itag[str(itag)] = media_item
+                        data['all_by_itag'] = all_by_itag
+                        self.setCache('yt_%s_%s' % (vid, quality), data, ttl=Const.MPD_CACHE_TTL)
+                        target_url = media_item['url']
+                        headers = dict(self.header or {})
+                        headers.update(media_item.get('headers') or {})
+                        if range_header:
+                            headers['Range'] = range_header
+                        replaced = True
+                        break
+                if not replaced:
+                    time.sleep(1)
+                    continue
+                continue
+            except Exception:
+                time.sleep(1)
+                continue
+
+        try:
+            body = resp.read()
+        except Exception:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if attempt < max_retries:
+                time.sleep(1)
+                continue
+            return [502, 'text/plain', '代理媒体读取失败']
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+        out_headers = {
+            'Content-Type': content_type,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-cache',
+        }
+        out_status = status
+
+        if status == 200 and range_header:
+            parsed = self._split_range(range_header)
+            if parsed:
+                req_start, req_end = parsed
+                full_len = len(body)
+                if req_start >= full_len:
+                    return [416, 'text/plain', b'',
+                            {'Content-Type': 'text/plain', 'Content-Range': 'bytes */%d' % full_len}]
+                end_pos = req_end + 1 if req_end is not None else full_len
+                body = body[req_start:min(end_pos, full_len)]
+                out_status = 206
+                out_headers['Content-Range'] = 'bytes %d-%d/%d' % (
+                    req_start, req_start + len(body) - 1, full_len)
+
+        content_range = resp_headers.get('content-range') if resp_headers else None
+        if content_range and 'Content-Range' not in out_headers:
+            out_headers['Content-Range'] = content_range
+        out_headers['Content-Length'] = str(len(body))
+        return [out_status, content_type, body, out_headers]
+
+    return [502, 'text/plain', '代理媒体失败']
+
+
+Spider._proxy_media = _proxy_media
+
+
+def _proxy_single(self, params):
+    vid = params.get('vid')
+    data = self.getCache('yt_single_%s' % vid) if vid else None
+    if not data:
+        return [404, 'text/plain', '播放缓存已过期或不存在']
+    target_url = data.get('url')
+    if not target_url:
+        return [404, 'text/plain', '播放地址不存在']
+    headers = dict(data.get('headers') or self.header or {})
+    range_header = self._parse_media_range(params)
+    if range_header:
+        headers['Range'] = range_header
+    resp = self._http_get(target_url, headers, timeout=120)
+    if resp is None:
+        return [502, 'text/plain', '代理播放失败: 无法连接']
+    try:
+        status = getattr(resp, 'status', getattr(resp, 'code', 200)) or 200
+        content_type = (getattr(resp, 'headers', None) or {}).get('content-type') or 'video/mp4'
+        body = resp.read()
+    except Exception:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        return [502, 'text/plain', '代理播放失败']
+    try:
+        resp.close()
+    except Exception:
+        pass
+    out_headers = {
+        'Content-Type': content_type,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+        'Content-Length': str(len(body)),
+    }
+    if status == 200 and range_header:
+        parsed = self._split_range(range_header)
+        if parsed:
+            req_start, req_end = parsed
+            full_len = len(body)
+            if req_start >= full_len:
+                return [416, 'text/plain', b'',
+                        {'Content-Type': 'text/plain', 'Content-Range': 'bytes */%d' % full_len}]
+            end_pos = req_end + 1 if req_end is not None else full_len
+            body = body[req_start:min(end_pos, full_len)]
+            status = 206
+            out_headers['Content-Range'] = 'bytes %d-%d/%d' % (
+                req_start, req_start + len(body) - 1, full_len)
+            out_headers['Content-Length'] = str(len(body))
+    return [status, content_type, body, out_headers]
+
+
+Spider._proxy_single = _proxy_single
+
+# ========================= 四次修复结束 =========================# ========================= 五次修复（最近播放 / 登录态实际检测 / 置末） =========================
+
+AUTH_STATE_CACHE_TTL = 300
+
+
+def _detect_auth(self):
+    """实际检测登录态：已登录 / 未登录 / 已失效"""
+    cached = getattr(self, '_auth_state_cache', None)
+    if cached and (time.time() - cached[1]) < AUTH_STATE_CACHE_TTL:
+        return cached[0]
+
+    has_cookie = bool(self.header.get('Cookie')) or bool(self.extendDict.get('cookie'))
+    if not has_cookie:
+        self._auth_state_cache = ('未登录', time.time())
+        return '未登录'
+
+    try:
+        page = self.session.get('https://www.youtube.com/feed/subscriptions', timeout=20).text
+        data = self.yt_video._extract_json_after(page, 'ytInitialData') or {}
+        blob = json.dumps(data, ensure_ascii=False) if data else page
+        if 'AVATAR_LOGGED_IN' in blob:
+            self._auth_state_cache = ('已登录', time.time())
+            return '已登录'
+        if 'account_menu' in blob and 'signInEndpoint' not in blob:
+            self._auth_state_cache = ('已登录', time.time())
+            return '已登录'
+        if 'signInEndpoint' in blob or 'topbar-signin' in page or 'ServiceLogin' in page:
+            self._auth_state_cache = ('已失效', time.time())
+            return '已失效'
+        self._auth_state_cache = ('已登录', time.time())
+        return '已登录'
+    except Exception:
+        self._auth_state_cache = ('已失效', time.time())
+        return '已失效'
+
+
+Spider._detect_auth = _detect_auth
+
+
+def homeContent(self, filter):
+    try:
+        state = self._detect_auth()
+    except Exception:
+        state = '未登录'
+    result = {
+        'class': [
+            {"type_id": Const.CAT_MOVIE, "type_name": "电影"},
+            {"type_id": Const.CAT_LIVE, "type_name": "直播"},
+            {"type_id": Const.CAT_MUSIC, "type_name": "音乐"},
+            {"type_id": Const.CAT_HDR, "type_name": "HDR"},
+            {"type_id": Const.CAT_FREE, "type_name": "免费"},
+            {"type_id": Const.CAT_SHORT, "type_name": "短剧"},
+            {"type_id": Const.CAT_CARTOON, "type_name": "动画片"},
+            {"type_id": Const.CAT_LOGIN, "type_name": f"最近播放 ({state})"},
+        ]
+    }
+    if filter:
+        video_filters = {}
+        for c in result['class']:
+            cid = c['type_id']
+            if cid in CATEGORY_FILTERS:
+                video_filters[cid] = CATEGORY_FILTERS[cid]
+        result['filters'] = video_filters
+    return result
+
+
+Spider.homeContent = homeContent
+
+# ========================= 五次修复结束 =========================

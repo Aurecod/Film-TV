@@ -27,13 +27,17 @@ CACHE_TTL = 30
 DEBUG = False
 
 CATS = [
+    ("popular_week", "本周热门"),
+    ("most_viewed", "最多观看"),
+    ("most_liked", "最多点赞"),
     ("videos", "视频"),
     ("censored", "有码"),
     ("uncensored", "无码"),
     ("reducing-mosaic", "减码"),
+    ("shorts", "Shorts・ショート動画"),
     ("folder/category/_", "\U0001F5C2\ufe0f 分类"),
-    ("folder/actress/_", "\U0001F483 女优"),
     ("folder/channel/_", "\U0001F3AC 频道"),
+    ("folder/actress/_", "\U0001F483 女优"),
 ]
 
 SORT_VALUES = [
@@ -67,6 +71,8 @@ class Spider(BaseSpider):
         self._cache_time = {}
         self._lock = threading.Lock()
         self.options = {}
+        self._seen = set()
+        self._shorts_cache = {}
 
     def init(self, extend=""):
         if isinstance(extend, dict):
@@ -86,6 +92,8 @@ class Spider(BaseSpider):
                 self.hosts = [site] + [h for h in self.hosts if h != site]
                 self.host = self.hosts[0]
         self.options = cfg
+        self._seen.clear()
+        self._shorts_cache.clear()
 
     def getDependence(self):
         return []
@@ -94,6 +102,8 @@ class Spider(BaseSpider):
         with self._lock:
             self._cache.clear()
             self._cache_time.clear()
+            self._seen.clear()
+            self._shorts_cache.clear()
         self.options = {}
 
     def isVideoFormat(self, url):
@@ -144,6 +154,28 @@ class Spider(BaseSpider):
                 else:
                     items, pagecount = self._fetch_folder(f_type, f_val, pg, extend)
                     return self._page_items(items, pg, pagecount)
+        if tid == "shorts":
+            items, pagecount = self._fetch_shorts_list(pg)
+            vods = []
+            for it in items:
+                media = it.get("media") or ""
+                name = it.get("name") or str(it.get("id") or "") or "Shorts"
+                pic = it.get("pic") or ""
+                vods.append({
+                    "vod_id": "shorts:%s" % str(it.get("id") or ""),
+                    "vod_name": name,
+                    "vod_pic": pic,
+                    "vod_remarks": it.get("remarks") or "",
+                    "vod_play_from": "正片",
+                    "vod_play_url": "正片$%s" % media if media else "",
+                })
+            return {
+                "list": vods,
+                "page": pg,
+                "pagecount": pagecount,
+                "limit": PAGE_SIZE,
+                "total": len(vods),
+            }
         items, pagecount = self._fetch_list(tid, pg, extend)
         return self._page_items(items, pg, pagecount)
 
@@ -161,7 +193,34 @@ class Spider(BaseSpider):
         return self._page_items(items, pg, pagecount)
 
     def playerContent(self, flag, id, vipFlags):
-        vid = self._extract_id(str(id or ""))
+        play_id = str(id or "").strip()
+        # Shorts 等：vod_play_url 直接嵌了完整 m3u8/直链地址，播放器把它作为 id 传入
+        if play_id.startswith("http://") or play_id.startswith("https://"):
+            return {
+                "parse": 0,
+                "jx": 0,
+                "url": play_id,
+                "header": self._string_map({"User-Agent": UA, "Referer": self.host + PREFIX + "/shorts/"}),
+            }
+        if play_id.startswith("shorts:"):
+            uid = play_id.split(":", 1)[1]
+            item = self._shorts_cache.get(uid)
+            url = (item.get("media") if item else "") or ""
+            if not url:
+                items, _ = self._fetch_shorts_list(1, dedup=False)
+                for x in items:
+                    if str(x.get("id") or "") == uid:
+                        url = x.get("media") or ""
+                        break
+            if not url:
+                return {"parse": 0, "msg": "无法获取播放地址"}
+            return {
+                "parse": 0,
+                "jx": 0,
+                "url": url,
+                "header": self._string_map({"User-Agent": UA, "Referer": self.host + PREFIX + "/shorts/"}),
+            }
+        vid = self._extract_id(play_id)
         url = self._fetch_play(vid)
         if not url:
             return {"parse": 0, "msg": "无法获取播放地址"}
@@ -197,6 +256,8 @@ class Spider(BaseSpider):
             tid = c["type_id"]
             if tid == "folder/category/_":
                 result[tid] = [sort_filter, vt_filter]
+            elif tid == "shorts":
+                result[tid] = []
             elif tid.startswith("folder/"):
                 result[tid] = []
             else:
@@ -243,7 +304,7 @@ class Spider(BaseSpider):
             return items
         blocks = re.split(r'<article class="video-card', html)
         for blk in blocks[1:]:
-            m = re.search(r'href="' + re.escape(PREFIX) + r'/video/(\d+)[^"]*"', blk)
+            m = re.search(r'href="' + re.escape(PREFIX) + r'/?(?:video/)?(\d+)[^"]*"', blk)
             if not m:
                 continue
             vid = m.group(1)
@@ -285,21 +346,30 @@ class Spider(BaseSpider):
 
     def _fetch_list(self, tid, pg, extend):
         extend = extend or {}
-        path = {
-            "videos": PREFIX + "/videos",
-            "censored": PREFIX + "/censored",
-            "uncensored": PREFIX + "/uncensored",
-            "reducing-mosaic": PREFIX + "/reducing-mosaic",
-        }.get(tid)
+        if tid in ("popular_week", "most_viewed", "most_liked", "videos"):
+            path = PREFIX + "/videos"
+        else:
+            path = {
+                "censored": PREFIX + "/censored",
+                "uncensored": PREFIX + "/uncensored",
+                "reducing-mosaic": PREFIX + "/reducing-mosaic",
+            }.get(tid)
         if not path:
             return [], pg
         url = self.host + path
         params = []
         if pg > 1:
             params.append("page=%d" % pg)
-        sort = extend.get("sort")
-        if sort:
-            params.append("sort=" + quote(str(sort), safe=""))
+        if tid == "popular_week":
+            params.append("sort=popular_week")
+        elif tid == "most_viewed":
+            params.append("sort=most_viewed")
+        elif tid == "most_liked":
+            params.append("sort=most_liked")
+        else:
+            sort = extend.get("sort")
+            if sort:
+                params.append("sort=" + quote(str(sort), safe=""))
         if params:
             url += "?" + "&".join(params)
         html = self._get_html(url, headers={"Referer": self.host + PREFIX + "/"})
@@ -343,6 +413,60 @@ class Spider(BaseSpider):
         html = self._get_html(url, headers={"Referer": self.host + PREFIX + "/"})
         items = self._parse_cards(html)
         return items, self._pagecount(html, pg, len(items))
+
+    def _fetch_shorts_list(self, pg=1, dedup=True):
+        """从 Shorts API 获取短视频列表，返回 (items, pagecount)。dedup=True 时跨页去重。"""
+        url = "%s%s/shorts/feed" % (self.host, PREFIX)
+        params = []
+        if pg and pg > 1:
+            params.append("page=%d" % pg)
+        if params:
+            url += "?" + "&".join(params)
+        headers = {
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "X-Shorts-Navigation": "1",
+            "Referer": self.host + PREFIX + "/shorts/",
+        }
+        resp = self._req(url, headers=headers, timeout=15000)
+        resp = self._resp_dict(resp)
+        if resp.get("error") or not (200 <= (resp.get("code") or 0) < 300):
+            return [], pg
+        try:
+            data = json.loads(resp.get("content", "") or "{}")
+        except Exception:
+            return [], pg
+        if not data.get("success"):
+            return [], pg
+        items = []
+        for it in data.get("items") or []:
+            uid = str(it.get("uid") or "")
+            if not uid:
+                continue
+            name = it.get("caption") or uid
+            poster = it.get("poster") or ""
+            actress = it.get("actress") or {}
+            actress_name = actress.get("name") or ""
+            likes = it.get("likes") or 0
+            remarks = actress_name or ""
+            if likes:
+                remarks = ("%s · %d 赞" % (remarks, likes)) if remarks else ("%d 赞" % likes)
+            item = {
+                "id": uid,
+                "name": name,
+                "pic": self._fix_url(poster) if poster else "",
+                "media": it.get("media") or "",
+                "remarks": remarks,
+            }
+            self._shorts_cache[uid] = item
+            if dedup:
+                if uid in self._seen:
+                    continue
+                self._seen.add(uid)
+            items.append(item)
+        has_more = len(items) >= 8
+        pagecount = 9999 if has_more else pg
+        return items, pagecount
 
     def _fetch_folder_entries(self, type_, pg):
         page_map = {
@@ -439,11 +563,13 @@ class Spider(BaseSpider):
         return mapping
 
     def _detail(self, vid):
+        vid = str(vid)
+        if vid.startswith("shorts:"):
+            return self._detail_shorts(vid)
         vid = self._extract_id(vid)
         if not vid:
             return {"list": [], "msg": "未找到此影片"}
-        url = "%s%s/video/%s" % (self.host, PREFIX, vid)
-        html = self._get_html(url, headers={"Referer": self.host + PREFIX + "/"})
+        html = self._detail_html(vid)
         if not html:
             return {"list": [], "msg": "未找到此影片"}
         name = ""
@@ -541,6 +667,36 @@ class Spider(BaseSpider):
         }
         return {"list": [vod]}
 
+    def _detail_shorts(self, play_id):
+        """Shorts 详情：优先从缓存查找，找不到再拉 feed 匹配。"""
+        uid = play_id.split(":", 1)[1] if ":" in play_id else play_id
+        it = self._shorts_cache.get(uid)
+        if not it:
+            items, _ = self._fetch_shorts_list(1, dedup=False)
+            for x in items:
+                if str(x.get("id") or "") == uid:
+                    it = x
+                    break
+        if not it:
+            return {"list": [], "msg": "未找到此影片"}
+        media = it.get("media") or ""
+        return {
+            "list": [{
+                "vod_id": play_id,
+                "vod_name": it.get("name") or "",
+                "vod_pic": it.get("pic") or "",
+                "type_name": "",
+                "vod_year": "",
+                "vod_area": "",
+                "vod_remarks": it.get("remarks") or "",
+                "vod_director": "",
+                "vod_actor": "",
+                "vod_content": it.get("name") or "",
+                "vod_play_from": "正片",
+                "vod_play_url": "正片$%s" % media if media else "",
+            }]
+        }
+
     def _clickable_actor(self, slug, name):
         if not name:
             return ""
@@ -566,19 +722,72 @@ class Spider(BaseSpider):
         self._set_cache(ck, mapping)
         return mapping
 
+    def _detail_html(self, vid):
+        """获取详情页 HTML，自动跟随 301/302 重定向（站点详情页须带 slug，不带会 301）。"""
+        if not vid:
+            return ""
+        start_url = "%s%s/video/%s" % (self.host, PREFIX, vid)
+        html = self._get_html(start_url, headers={"Referer": self.host + PREFIX + "/"})
+        if html:
+            return html
+        # _get_html 对非 2xx 直接放弃；手动跟随一次重定向
+        try:
+            resp = self._req(start_url, headers={"Referer": self.host + PREFIX + "/"})
+            if isinstance(resp, dict) and not resp.get("error"):
+                code = resp.get("code") or 0
+                if code in (301, 302, 303, 307, 308):
+                    loc = ""
+                    for k, v in (resp.get("headers") or {}).items():
+                        if k.lower() == "location":
+                            loc = v
+                            break
+                    if loc:
+                        if loc.startswith("/"):
+                            loc = self.host.rstrip("/") + loc
+                        elif loc.startswith("//"):
+                            loc = "https:" + loc
+                        html = self._get_html(loc, headers={"Referer": start_url})
+                        if html:
+                            return html
+        except Exception:
+            pass
+        return ""
+
+    def _extract_direct_src(self, html):
+        """从页面中提取直连视频地址（<source src>/<video src>），用于无 ticket 的 AI 预览等页面。"""
+        if not html:
+            return ""
+        for pat in (
+            r'<source[^>]+src="([^"]+\.m3u8[^"]*)"',
+            r'<source[^>]+src="([^"]+\.mp4[^"]*)"',
+            r'<video[^>]+src="([^"]+\.m3u8[^"]*)"',
+            r'<video[^>]+src="([^"]+\.mp4[^"]*)"',
+        ):
+            m = re.search(pat, html)
+            if m:
+                src = m.group(1).strip()
+                if src.startswith("//"):
+                    src = "https:" + src
+                elif src.startswith("/"):
+                    src = self.host.rstrip("/") + src
+                if src:
+                    return src
+        return ""
+
     def _fetch_play(self, vid):
         if not vid:
             return ""
-        detail_url = "%s%s/video/%s" % (self.host, PREFIX, vid)
-        html = self._get_html(detail_url, headers={"Referer": self.host + PREFIX + "/"})
+        html = self._detail_html(vid)
         ticket = ""
         if html:
             m = re.search(r'"ticket":"([^"]+)"', html)
             if m:
                 ticket = m.group(1)
         if not ticket:
-            return ""
-        endpoint = "%s%s/video/%s/playback" % (self.host, PREFIX, vid)
+            # AI 等页面无 ticket，直接内嵌 <video>/<source> 直链（preview.mp4）
+            return self._extract_direct_src(html)
+        detail_url = "%s%s/video/%s" % (self.host, PREFIX, vid)
+        endpoint = detail_url + "/playback"
         headers = {
             "User-Agent": UA,
             "Accept": "application/json",
@@ -607,10 +816,12 @@ class Spider(BaseSpider):
             if not src:
                 continue
             if src.startswith("//"):
-                return "https:" + src
+                src = "https:" + src
             if src.startswith("/"):
-                return self.host + src
+                src = self.host + src
             if src.startswith("http"):
+                # 返回 playback token URL，让播放器自行处理 javtiful 的 302 重定向到 R2 CDN，
+                # 避免源码层面解析重定向可能导致的问题
                 return src
         return ""
 

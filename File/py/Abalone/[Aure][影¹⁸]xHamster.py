@@ -890,6 +890,25 @@ class Spider(BaseSpider):
                 channel = t.get("name")
                 break
 
+        # Fallback: when token decryption fails, extract direct video URLs from the page HTML
+        direct_urls = []
+        mv = re.search(r'<video[^>]+src="([^"]+)"', html)
+        if mv:
+            direct_urls.append(mv.group(1))
+        mh = re.search(r'https?://[^"\s<>]+\.m3u8[^"\s<>]*', html)
+        if mh:
+            direct_urls.append(mh.group(0))
+        # replace any non-http episode urls with direct ones (in order)
+        di = 0
+        for ep in episodes:
+            if not str(ep.get("url") or "").startswith("http") and di < len(direct_urls):
+                ep["url"] = direct_urls[di]
+                di += 1
+        # add any remaining direct urls as extra episodes
+        while di < len(direct_urls):
+            episodes.append({"name": "直链" if di == 0 else "HLS", "url": direct_urls[di]})
+            di += 1
+
         return {
             "name": video_info.get("title") or video_entity.get("title") or vid,
             "episodes": episodes,
@@ -942,8 +961,16 @@ class Spider(BaseSpider):
 
         episodes = data.get("episodes") or []
         if ep_idx <= len(episodes):
-            return episodes[ep_idx - 1].get("url", "")
+            url = episodes[ep_idx - 1].get("url", "")
         elif episodes:
-            return episodes[0].get("url", "")
-        return ""
+            url = episodes[0].get("url", "")
+        else:
+            url = ""
+        if not url or not str(url).startswith("http"):
+            for ep in episodes:
+                u = str(ep.get("url") or "")
+                if u.startswith("http"):
+                    url = u
+                    break
+        return url or ""
 

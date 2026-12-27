@@ -142,10 +142,26 @@ class Spider(BaseSpider):
         url = self._fetch_play(str(id or ""))
         if not url:
             return {"parse": 0, "msg": "无法获取播放地址"}
-        proxy = self._proxy_url({"type": "hls", "url": self._e64(url)})
+        # Extract media_id and ep from play_id for Referer
+        play_id = str(id or "")
+        media_id = ""
+        ep = "1"
+        m = re.search(r"/play/(\d+)-(\d+)-(\d+)", play_id)
+        if m:
+            media_id = m.group(1)
+            ep = m.group(3)
+        elif play_id.startswith("/play/"):
+            m = re.search(r"/play/(\d+)-(\d+)-(\d+)", play_id)
+            if m:
+                media_id = m.group(1)
+                ep = m.group(3)
+        referer = ""
+        if media_id:
+            referer = PLAYER_REFERER + "?url=%s%%7C%s" % (media_id, ep)
+        proxy = self._proxy_url({"type": "hls", "url": self._e64(url), "referer": referer})
         if proxy:
-            return {"parse": 0, "jx": 0, "url": proxy, "header": {"User-Agent": UA}}
-        return {"parse": 0, "jx": 0, "url": url, "header": {"User-Agent": UA}}
+            return {"parse": 0, "jx": 0, "url": proxy, "header": {"User-Agent": UA, "Referer": referer}}
+        return {"parse": 0, "jx": 0, "url": url, "header": {"User-Agent": UA, "Referer": referer}}
 
     def liveContent(self, url):
         return "[]"
@@ -158,19 +174,23 @@ class Spider(BaseSpider):
                 params = {}
         params = params or {}
         ptype = params.get("type")
+        referer = params.get("referer", "")
         if ptype == "hls":
-            return self._proxy_hls(params.get("url", ""))
+            return self._proxy_hls(params.get("url", ""), referer)
         if ptype == "seg":
-            return self._proxy_seg(params.get("url", ""))
+            return self._proxy_seg(params.get("url", ""), referer)
         return [404, "text/plain", ""]
 
     localProxy = proxy
 
-    def _proxy_hls(self, enc):
+    def _proxy_hls(self, enc, referer=""):
         url = self._d64(enc)
         if not url:
             return [404, "text/plain", ""]
-        text = self._get_html(url, cookie=True, headers={"User-Agent": UA})
+        hdrs = {"User-Agent": UA}
+        if referer:
+            hdrs["Referer"] = referer
+        text = self._get_html(url, cookie=True, headers=hdrs)
         if not text:
             return [404, "text/plain", ""]
         host = self._origin(url)
@@ -178,17 +198,22 @@ class Spider(BaseSpider):
         def _rewrite(m):
             rel = m.group(0)
             absu = host + rel
-            return self._proxy_url({"type": "seg", "url": self._e64(absu)})
+            # Pass referer to segment proxy
+            return self._proxy_url({"type": "seg", "url": self._e64(absu), "referer": referer})
 
-        text = re.sub(r"/huangguo\.php\?ac=media&t=[A-Za-z0-9_\-]+", _rewrite, text)
+        # Rewrite both m3u8 (ac=media) and segment/key (ac=seg) URLs
+        text = re.sub(r"/huangguo\.php\?ac=(?:media|seg)&t=[A-Za-z0-9_\-]+", _rewrite, text)
         body = text.encode("utf-8", "replace")
         return [200, "application/vnd.apple.mpegurl", self._img_stream(body), {}]
 
-    def _proxy_seg(self, enc):
+    def _proxy_seg(self, enc, referer=""):
         url = self._d64(enc)
         if not url:
             return [404, "text/plain", ""]
-        data = self._get_bytes(url, cookie=True, headers={"User-Agent": UA})
+        hdrs = {"User-Agent": UA}
+        if referer:
+            hdrs["Referer"] = referer
+        data = self._get_bytes(url, cookie=True, headers=hdrs)
         if not data:
             return [404, "text/plain", ""]
         return [200, "application/octet-stream", self._img_stream(data), {}]

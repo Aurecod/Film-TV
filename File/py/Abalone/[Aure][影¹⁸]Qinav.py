@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# [Qinav¹⁸  更新于:2026-11-12 22:55]
+# [Qinav¹⁸  更新于:2026-12-26 23:50]
 import json
 import re
 import time
@@ -155,13 +155,22 @@ class Spider(BaseSpider):
             return {"code": 0, "content": "", "headers": {}, "error": str(e)}
 
     def _get_html(self, url, **kw):
-        resp = self._req(url, **kw)
-        if resp.get("error"):
-            return None
-        code = resp.get("code") or 0
-        if not 200 <= code < 300:
-            return None
-        return resp.get("content", "")
+        content = None
+        for attempt in range(3):
+            resp = self._req(url, **kw)
+            if resp.get("error"):
+                content = None
+                continue
+            code = resp.get("code") or 0
+            if not 200 <= code < 300:
+                return None
+            content = resp.get("content", "") or ""
+            # 截断检测：完整 HTML 页以 doctype/html 开头且应含 </html>，缺失则重试
+            low = content.strip().lower()
+            if low.startswith(("<!doctype", "<html")) and "</html>" not in low:
+                continue
+            return content
+        return content
 
     def _fetch_bytes(self, url, referer=None, extra=None):
         if not url:
@@ -237,11 +246,11 @@ class Spider(BaseSpider):
 
     def _fetch_list(self, tid, pg):
         if pg <= 1:
-            url = f"{self.host}/site/5/{tid}.html"
+            url = f"{self.host}/category/{tid}.html"
         else:
-            url = f"{self.host}/site/5/{tid}-{pg}.html"
+            url = f"{self.host}/category/{tid}-{pg}.html"
         html = self._get_html(url)
-        return self._parse_list(html), self._parse_pagecount(html, f"site/5/{tid}")
+        return self._parse_list(html), self._parse_pagecount(html, f"category/{tid}")
 
     def _parse_pagecount(self, html, path):
         if not html:
@@ -312,28 +321,35 @@ class Spider(BaseSpider):
     def _parse_list(self, html):
         if not html:
             return []
+        # 新结构：每张卡片是一个 <ul> 块，<li class="image"> 里 <a> 含 <img>，
+        # <li class="title"> 里 <a> 含标题（两个独立锚点）
         items = []
-        for m in re.finditer(r'<a[^>]+href="(/video/(\d+)\.html)"[^>]*>(.*?)</a>', html, re.S):
-            href, vid, inner = m.group(1), m.group(2), m.group(3)
+        seen = {}
+        for chunk in html.split("<ul>")[1:]:
+            chunk = chunk.split("</ul>", 1)[0]
+            tm = re.search(r'<li class="title">\s*<a href="/video/(\d+)\.html"[^>]*>(.*?)</a>', chunk, re.S)
+            if not tm:
+                continue
+            vid, title = tm.group(1), re.sub(r'<[^>]+>', '', tm.group(2)).strip()
+            if not title or vid in seen:
+                continue
             pic = ""
-            im = re.search(r'img="([^"]+)"', inner)
+            im = re.search(r'<a href="/video/\d+\.html"[^>]*>\s*<img[^>]*>', chunk, re.S)
             if im:
-                pic = im.group(1)
-            im2 = re.search(r'src="([^"]+)"', inner)
-            if not pic and im2:
-                pic = im2.group(1)
+                tag = im.group(0)
+                pm = re.search(r'\bimg="([^"]+)"', tag)
+                if not pm:
+                    pm = re.search(r'src="(https?://[^"]+)"', tag)
+                if pm:
+                    pic = pm.group(1)
+                    if pic.startswith("/static/") or "loading.gif" in pic:
+                        pic = ""
             note = ""
-            nm = re.search(r'<span class="note">([^<]*)</span>', inner)
+            nm = re.search(r'<span class="note">([^<]*)</span>', chunk)
             if nm:
                 note = nm.group(1).strip()
-            tm = re.search(r'<li class="title">([^<]*)</li>', inner)
-            title = tm.group(1).strip() if tm else ""
-            if not title:
-                tm2 = re.search(r'<li class="title">(.*?)</li>', inner, re.S)
-                if tm2:
-                    title = re.sub(r'<[^>]+>', '', tm2.group(1)).strip()
-            if title and not pic.startswith("/static/"):
-                items.append({"id": vid, "name": title, "pic": pic, "remarks": note})
+            seen[vid] = True
+            items.append({"id": vid, "name": title, "pic": pic, "remarks": note})
         return items
 
     def _vod(self, item):
@@ -396,7 +412,24 @@ class Spider(BaseSpider):
     def detailContent(self, ids):
         if not ids:
             return {"list": []}
-        responses = [self._detail(str(video_id)) for video_id in ids]
+        # ids 可能是字符串（单个 vid / 逗号分隔 / JSON 列表）或列表；
+        # 字符串直接迭代会按字符拆，必须规整成 vid 列表
+        if not isinstance(ids, (list, tuple)):
+            s = str(ids).strip()
+            if s.startswith("[") and s.endswith("]"):
+                try:
+                    parsed = json.loads(s)
+                    ids = parsed if isinstance(parsed, list) else [s]
+                except Exception:
+                    ids = [s]
+            elif "," in s:
+                ids = [x.strip() for x in s.split(",")]
+            else:
+                ids = [s]
+        ids = [str(v).strip() for v in ids if v is not None and str(v).strip() != ""]
+        if not ids:
+            return {"list": []}
+        responses = [self._detail(vid) for vid in ids]
         merged = {k: v for k, v in (responses[0] or {}).items() if k != "list"}
         merged["list"] = [item for response in responses for item in (response.get("list") or [])]
         return merged
@@ -456,16 +489,42 @@ class Spider(BaseSpider):
             pm2 = re.search(r'<img[^>]+img="([^"]+)"', html)
             if pm2:
                 pic = pm2.group(1)
+        # 分类：简介首段（格式 "分类，，标题，"）
+        category = ""
+        if desc:
+            first = desc.split("，")[0].split(",")[0].strip()
+            if first and len(first) <= 16 and first != name:
+                category = first
+        # 时长/上传时间：从详情页自身卡片（右栏第一个同款卡片）提取
+        duration = ""
+        upload = ""
+        cm = re.search(r'<li class="image">\s*<a href="/video/%s\.html"[^>]*>(.*?)</a>' % re.escape(str(vid)), html, re.S)
+        if cm:
+            block = cm.group(1)
+            dm2 = re.search(r'<span class="note">([\d:]+)</span>', block)
+            if dm2:
+                duration = dm2.group(1)
+            um = re.search(r'icon-time"></i>\s*([^<]+)</span>', block)
+            if um:
+                upload = um.group(1).strip()
         url = self._fetch_play(vid)
         if not url:
             url = vid
+        parts = []
+        if category:
+            parts.append("分类：" + category)
+        if duration:
+            parts.append("时长：" + duration)
+        if upload:
+            parts.append("上传：" + upload)
+        description = "\n".join(parts) if parts else desc
         return {
             "name": name,
-            "description": desc,
+            "description": description,
             "pic": pic,
             "url": url,
-            "category": "",
-            "duration": "",
+            "category": category,
+            "duration": duration,
             "source_name": "正片",
         }
 
@@ -609,7 +668,7 @@ class Spider(BaseSpider):
             html = self._get_html(self.host + "/")
             if html:
                 seen = {}
-                for m in re.finditer(r'<a href="(/site/5/(\d+)\.html)"[^>]*>(?:<i[^>]*></i>)?\s*([^<]+)</a>', html):
+                for m in re.finditer(r'<a href="(/category/(\d+)\.html)"[^>]*>(?:<i[^>]*></i>)?\s*([^<]+)</a>', html):
                     cid, nm = m.group(2), m.group(3).strip()
                     if cid and nm and cid not in seen:
                         seen[cid] = True

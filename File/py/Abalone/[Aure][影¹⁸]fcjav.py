@@ -4,7 +4,7 @@ import sys
 import re
 import json
 import base64
-from urllib.parse import quote, urljoin, unquote
+from urllib.parse import quote, urljoin, unquote, urlencode, urlparse, parse_qs
 
 sys.path.append('..')
 try:
@@ -102,10 +102,21 @@ class _NetSession(object):
             ctx = _ssl._create_unverified_context()
         except Exception:
             ctx = None
-        body = _up.urlencode(data or {}).encode("utf-8")
+        if isinstance(data, (bytes, bytearray)):
+            body = bytes(data)
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        elif isinstance(data, dict):
+            body = _up.urlencode(data).encode("utf-8")
+        else:
+            body = b""
         req = _ur.Request(full, data=body, headers=headers, method="POST")
         with _ur.urlopen(req, timeout=timeout or 15, context=ctx) as resp:
             raw = resp.read()
+            enc = resp.headers.get("Content-Encoding", "")
+            if "gzip" in enc:
+                import gzip as _g
+                raw = _g.decompress(raw)
             return {"code": resp.status, "content": raw, "headers": dict(resp.headers), "error": ""}
     def get(self, url, params=None, headers=None, timeout=None, **kw):
         h = self._merge(headers)
@@ -133,7 +144,13 @@ class _NetSession(object):
         if timeout:
             timeout_s = int(timeout) / 1000 if timeout > 100 else int(timeout)
         if self.net is not None:
-            opts = {"method": "POST", "headers": h, "postType": "form", "data": data or {}}
+            # net.req form expects dict; if string body, send as raw
+            if isinstance(data, str):
+                opts = {"method": "POST", "headers": h, "postType": "raw", "data": data}
+            elif isinstance(data, (bytes, bytearray)):
+                opts = {"method": "POST", "headers": h, "postType": "raw", "data": bytes(data).decode("utf-8", "ignore")}
+            else:
+                opts = {"method": "POST", "headers": h, "postType": "form", "data": data or {}}
             if timeout_s:
                 opts["timeout"] = int(timeout_s * 1000)
             try:
@@ -283,6 +300,12 @@ class Spider(BaseSpider):
 
     def getDependence(self):
         return []
+
+    def log(self, *args, **kwargs):
+        try:
+            print(args, kwargs)
+        except Exception:
+            pass
 
     def init(self, extend=""):
         self.extend = extend or ""
@@ -587,11 +610,106 @@ class Spider(BaseSpider):
         if not iframe_html:
             return ""
         for pat in [r"var\s+urlPlay\s*=\s*'([^']+)'", r'var\s+urlPlay\s*=\s*"([^"]+)"',
-                    r'"file"\s*:\s*"([^"]+)"', r"'file'\s*:\s*'([^']+)'"]:
+                    r'"file"\s*:\s*"([^"]+)"', r"'file'\s*:\s*'([^']+)'",
+                    r'source\s+src="([^"]+)"', r'source\s+src=\'([^\']+)\'']:
             m = re.search(pat, iframe_html)
             if m and m.group(1):
                 return m.group(1).strip()
+        # m3u8/mp4 direct in html
+        m = re.search(r'(https?://[^\s"\'\\]+(?:\.m3u8|\.mp4)[^\s"\'\\]*)', iframe_html)
+        if m:
+            return m.group(1).strip()
         return ""
+
+    def _resolve_f4_embed(self, iframe_url, referer=""):
+        """Resolve f4scdn/f4stream embed: iframe page has data-api -> /api/play/{id}?ab=0 returns src."""
+        if not iframe_url:
+            return ""
+        try:
+            ref = referer or (self.host + "/")
+            # iframe_url may be relative
+            if iframe_url.startswith("//"):
+                iframe_url = "https:" + iframe_url
+            elif iframe_url.startswith("/"):
+                m = re.match(r'(https?://[^/]+)', ref)
+                base = m.group(1) if m else self.host
+                iframe_url = base + iframe_url
+            iframe_host = ""
+            mhost = re.match(r'(https?://[^/]+)', iframe_url)
+            if mhost:
+                iframe_host = mhost.group(1)
+
+            ih = self._fetch(iframe_url, headers={
+                "User-Agent": self.headers["User-Agent"],
+                "Referer": ref,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            })
+            if not ih:
+                return ""
+            # direct url in iframe
+            direct = self._extract_play_url(ih)
+            if direct:
+                return direct
+
+            # f4scdn style: data-api="/api/play/<id>"
+            api_path = ""
+            m = re.search(r'data-api="([^"]+)"', ih)
+            if m:
+                api_path = m.group(1)
+            if not api_path:
+                # maybe full api url
+                m = re.search(r'(https?://[^"\']+/api/play/[^"\']+)', ih)
+                if m:
+                    api_path = m.group(1)
+            if not api_path:
+                return ""
+            if api_path.startswith("/"):
+                api_url = (iframe_host or "https://f4scdn.com") + api_path
+            elif api_path.startswith("http"):
+                api_url = api_path
+            else:
+                api_url = (iframe_host or "https://f4scdn.com") + "/" + api_path.lstrip("/")
+
+            api_headers = {
+                "User-Agent": self.headers["User-Agent"],
+                "Referer": iframe_url,
+                "Accept": "application/json, text/plain, */*",
+                "Origin": iframe_host or "https://f4scdn.com",
+                "X-Requested-With": "XMLHttpRequest",
+            }
+            # ab=0 tells server adblock is not active
+            sep = "&" if "?" in api_url else "?"
+            api_try = api_url + sep + "ab=0"
+            resp_text = self._fetch(api_try, headers=api_headers)
+            j = None
+            if resp_text:
+                try:
+                    j = json.loads(resp_text)
+                except Exception:
+                    j = None
+            if not isinstance(j, dict) or (not j.get("url") and not j.get("src")):
+                # retry without extra params
+                resp_text = self._fetch(api_url, headers=api_headers)
+                if resp_text:
+                    try:
+                        j = json.loads(resp_text)
+                    except Exception:
+                        j = None
+            if not isinstance(j, dict):
+                return ""
+            # prefer src (direct signed playlist) then url
+            play = j.get("src") or ""
+            if not play:
+                u = j.get("url") or ""
+                if u:
+                    if u.startswith("/"):
+                        play = (iframe_host or "https://f4scdn.com") + u
+                    else:
+                        play = u
+            return play or ""
+        except Exception as e:
+            self.log({"resolve_f4_embed": "fail", "url": iframe_url, "error": str(e)})
+            return ""
 
     def playerContent(self, flag, id, vipFlags):
         raw = str(id or "")
@@ -639,7 +757,7 @@ class Spider(BaseSpider):
             "X-Requested-With": "XMLHttpRequest",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         }
-        body = "episode=%s&filmId=%s&pt=%s" % (eid, film_id, pt)
+        body = {"episode": eid, "filmId": film_id, "pt": pt}
         resp = self._post(self.host + "/ajax/player", data=body, headers=ajax_headers)
         if not resp:
             return {"parse": 1, "url": ("%s/v/%s" % (self.host, slug)) if slug else (self.host + "/movies"), "header": self.headers}
@@ -662,18 +780,200 @@ class Spider(BaseSpider):
             iframe_url = m.group(1)
 
         play_url = ""
+        embed_referer = ("%s/v/%s" % (self.host, slug)) if slug else (self.host + "/")
         if iframe_url:
-            ih = self._fetch(iframe_url, headers={"User-Agent": self.headers["User-Agent"], "Referer": self.host + "/"})
-            play_url = self._extract_play_url(ih)
+            # 1) Try to resolve known embed providers (f4scdn/f4stream etc.)
+            play_url = self._resolve_f4_embed(iframe_url, referer=embed_referer)
+            # 2) Fallback: fetch iframe and extract direct url
+            if not play_url:
+                ih = self._fetch(iframe_url, headers={"User-Agent": self.headers["User-Agent"], "Referer": embed_referer})
+                play_url = self._extract_play_url(ih)
 
         if play_url:
-            return {"parse": 0, "url": play_url, "header": {"User-Agent": self.headers["User-Agent"], "Referer": self.host + "/"}}
+            # For f4splay signed HLS, segments require Origin header. Some players
+            # do not forward custom headers to child segment requests, which causes
+            # only the first seconds to buffer then stall. Proxy the HLS so we can
+            # inject required headers for master/variant/segments consistently.
+            if "f4splay" in play_url or "f4scdn" in play_url or "playlist.txt" in play_url:
+                proxy_url = self._proxy_url({"type": "m3u8", "url": self._enc(play_url)})
+                if proxy_url:
+                    return {"parse": 0, "url": proxy_url, "header": {"User-Agent": self.headers["User-Agent"]}}
+            play_headers = {
+                "User-Agent": self.headers["User-Agent"],
+                "Referer": iframe_url or (self.host + "/"),
+                "Origin": "https://f4scdn.com" if "f4s" in (iframe_url or "") else (self.host),
+            }
+            return {"parse": 0, "url": play_url, "header": play_headers}
         if iframe_url:
-            return {"parse": 1, "url": iframe_url, "header": self.headers}
+            # Last resort: hand iframe to host player (may still work in some envs)
+            return {"parse": 1, "url": iframe_url, "header": {"User-Agent": self.headers["User-Agent"], "Referer": embed_referer}}
         return {"parse": 1, "url": ("%s/v/%s" % (self.host, slug)) if slug else (self.host + "/movies"), "header": self.headers}
+
+    def _enc(self, url):
+        try:
+            return base64.b64encode(str(url).encode('utf-8')).decode('utf-8')
+        except Exception:
+            return ''
+
+    def _dec(self, s):
+        try:
+            s = str(s or '')
+            s = unquote(s)
+            pad = '=' * (-len(s) % 4)
+            return base64.b64decode(s + pad).decode('utf-8', errors='ignore')
+        except Exception:
+            return ''
+
+    def _proxy_base(self):
+        u = None
+        for meth in ('getProxyUrl', 'proxyUrl'):
+            if hasattr(self, meth) and callable(getattr(self, meth)):
+                for arg in (True,):
+                    try:
+                        u = getattr(self, meth)(arg)
+                    except Exception:
+                        u = None
+                    if u:
+                        break
+                if not u:
+                    try:
+                        u = getattr(self, meth)()
+                    except Exception:
+                        u = None
+                if u:
+                    break
+        if not u:
+            return None
+        u = str(u)
+        u = re.sub(r'([?&])do=py(&|$)', r'\1', u)
+        u = u.rstrip('?&')
+        return u
+
+    def _proxy_url(self, params):
+        base = self._proxy_base()
+        if not base:
+            return ''
+        items = ['%s=%s' % (k, quote(str(v), safe='')) for k, v in params.items()]
+        if '?' in base:
+            return base + '&do=py&' + '&'.join(items)
+        return base + '?do=py&' + '&'.join(items)
+
+    def _proxy_media_url(self, base_url, seg, kind='media'):
+        absu = urljoin(base_url, seg)
+        return self._proxy_url({'type': kind, 'url': self._enc(absu)})
+
+    def _rewrite_m3u8_tag(self, line, base_url):
+        def replace_uri(m):
+            raw = m.group(1)
+            kind = 'm3u8' if (raw.endswith('.m3u8') or raw.endswith('.m3u')) else 'media'
+            return 'URI="%s"' % self._proxy_media_url(base_url, raw, kind)
+        return re.sub(r'URI="([^"]+)"', replace_uri, line)
+
+    def _rewrite_m3u8(self, text, base_url):
+        if not text:
+            return text
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        if '#EXT-X-STREAM-INF' in text:
+            out = []
+            for line in text.split('\n'):
+                s = line.strip()
+                if s and not s.startswith('#'):
+                    # non-# lines in a master are variant playlists
+                    out.append(self._proxy_media_url(base_url, s, 'm3u8'))
+                else:
+                    out.append(self._rewrite_m3u8_tag(line, base_url))
+            return '\n'.join(out) + '\n'
+        out = []
+        pending_extinf = None
+        for line in text.split('\n'):
+            s = line.strip()
+            if not s:
+                out.append(line)
+                continue
+            if s.startswith('#'):
+                if s.upper().startswith('#EXTINF'):
+                    pending_extinf = self._rewrite_m3u8_tag(line, base_url)
+                    continue
+                out.append(self._rewrite_m3u8_tag(line, base_url))
+            else:
+                if pending_extinf:
+                    out.append(pending_extinf)
+                    pending_extinf = None
+                kind = 'm3u8' if (s.endswith('.m3u8') or s.endswith('.m3u')) else 'media'
+                out.append(self._proxy_media_url(base_url, s, kind))
+        return '\n'.join(out) + '\n'
+
+    def _fetch_bytes(self, url, headers=None, timeout=20):
+        import urllib.request as _ur, ssl as _ssl
+        try:
+            h = {'User-Agent': self.headers.get('User-Agent', '')}
+            if headers:
+                h.update(headers)
+            ctx = _ssl._create_unverified_context()
+        except Exception:
+            ctx = None
+            h = {'User-Agent': self.headers.get('User-Agent', '')}
+            if headers:
+                h.update(headers)
+        try:
+            req = _ur.Request(url, headers=h, method='GET')
+            with _ur.urlopen(req, timeout=timeout, context=ctx) as resp:
+                raw = resp.read()
+                code = int(getattr(resp, 'status', 200) or 200)
+                return code, raw, dict(resp.headers or {})
+        except Exception as e:
+            self.log({'fetch_bytes_fail': str(e), 'url': url})
+            return 0, b'', {}
+
+    def _play_headers(self, url=''):
+        h = {
+            'User-Agent': self.headers.get('User-Agent', ''),
+            'Accept': '*/*',
+            'Accept-Encoding': 'identity',
+            'Connection': 'keep-alive',
+        }
+        if 'f4splay' in (url or '') or 'f4scdn' in (url or ''):
+            h['Origin'] = 'https://f4scdn.com'
+            h['Referer'] = 'https://f4scdn.com/'
+        else:
+            h['Referer'] = self.host + '/'
+        return h
+
+    def proxy(self, params):
+        try:
+            if isinstance(params, str):
+                if params.startswith('{'):
+                    params = json.loads(params)
+                else:
+                    qs = parse_qs(params)
+                    params = {k: (v[0] if isinstance(v, list) and v else v) for k, v in qs.items()}
+            if not isinstance(params, dict):
+                return [404, 'text/plain', 'bad params']
+            t = str(params.get('type') or '')
+            url = self._dec(params.get('url') or '')
+            if not url:
+                return [404, 'text/plain', 'missing url']
+            if t == 'm3u8':
+                code, data, _ = self._fetch_bytes(url, headers=self._play_headers(url), timeout=20)
+                if code != 200 or not data:
+                    return [502, 'text/plain', ('m3u8 fetch failed %s' % code).encode('utf-8'), {}]
+                text = data.decode('utf-8', errors='ignore')
+                body = self._rewrite_m3u8(text, url)
+                return [200, 'application/vnd.apple.mpegurl', body.encode('utf-8'), {}]
+            if t in ('media', 'ts'):
+                code, data, headers = self._fetch_bytes(url, headers=self._play_headers(url), timeout=30)
+                if code not in (200, 206) or not data:
+                    return [502, 'text/plain', ('segment fetch failed %s' % code).encode('utf-8'), {}]
+                # f4splay serves TS segments as image/png (.png name). ExoPlayer needs
+                # video/mp2t to demux them as MPEG-TS (avc1). Force the correct type so
+                # the HLS extractor picks TsExtractor instead of rejecting the segment.
+                ct = 'video/mp2t'
+                return [200, ct, bytes(data), {}]
+            return [404, 'text/plain', 'unsupported type', {}]
+        except Exception as e:
+            return [500, 'text/plain', ('proxy error: %s' % e).encode('utf-8'), {}]
+
+    localProxy = proxy
 
     def action(self, action):
         return {"msg": "不支持此操作"}
-
-    def proxy(self, params):
-        return [404, "text/plain", ""]

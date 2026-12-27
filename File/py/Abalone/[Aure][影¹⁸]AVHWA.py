@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-# [AVHWA¹⁸  更新于:2026-11-11 12:52]
+# [AVHWA¹⁸  更新于:2026-12-26 12:50]
+# 修复：播放 404 / 503 / 首帧后失败 / 整片载完才播放导致超时。root cause：proxy 侧用 _get_bytes(resp.read()) 把整个 MP4 载入内存再返回，几十 MB～几百 MB 的视频必须下载完才播放，播放器等不及超时。
+# 改动：playerContent 独立获取 embed 页的 PHPSESSID cookie + video_url，直接返回视频直链（parse=0），header 带 Cookie，让播放器原生流式边下边放，绕过 proxy 整片读取。proxy/_proxy_mp4 保留作为 fallback。
 import json
 import re
 import time
@@ -7,7 +9,7 @@ import threading
 import gzip
 import zlib
 import urllib.request
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 try:
     from base.spider import Spider as BaseSpider
@@ -19,17 +21,23 @@ except Exception:
             return [404, "text/plain", ""]
 
 NAME = "AVHWA"
-HOSTS = ["https://avhwa.com"]
+HOSTS = ["https://avhwa.com", "https://kissjav.li", "https://kpop.xxx", "https://mrdouga.com"]
 UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
 PAGE_SIZE = 30
 CACHE_TTL = 30
 DEBUG = False
 
 CATS = [
+    ("最新", "new"),
+    ("最热门", "hot"),
     ("KVIP", "vip"),
     ("JVIP", "jvip"),
-    ("HOT", "hot"),
-    ("Voyeur", "voyeur-jp"),
+    ("JAV", "jav"),
+    ("FC2PPV", "fc2ppv"),
+    ("韩国", "korean-porn"),
+    ("韩国BJ", "korean-bj"),
+    ("MyFans", "myfans"),
+    ("偷窥JP", "voyeur-jp"),
 ]
 FOLDER_CATS = [
     ("🗂️ 分类", "categories"),
@@ -47,6 +55,9 @@ class Spider(BaseSpider):
         self._good_host = None
         self._lock = threading.Lock()
         self.options = {}
+        self._play_cookies = {}   # embed 页下发的 PHPSESSID 等，视频直链常需带 cookie
+        self._alt_urls = {}       # code -> video_alt_url (720p 备选)
+        self._video_url_cache = {}  # code -> video_url，避免 proxy 侧重复访问 embed 页
 
     def init(self, extend=""):
         if isinstance(extend, dict):
@@ -173,16 +184,26 @@ class Spider(BaseSpider):
         code = m.group(1) if m else code
         if not code:
             return {"parse": 0, "msg": "无法获取播放地址"}
-        if not self._fetch_play(code):
+        # 独立获取 embed 页：提取 PHPSESSID cookie + video_url，直返直链让播放器流式播放
+        embed_url = self._fix("/embed/%s" % quote(code, safe=""))
+        html = self._get_html(embed_url, headers={"User-Agent": UA, "Referer": self.host + "/"})
+        if not html:
             return {"parse": 0, "msg": "无法获取播放地址"}
-        proxy_url = self._proxy_url({"type": "mp4", "url": code})
-        if not proxy_url:
+        cookie = self._play_cookie_header()
+        mv = re.search(r"video_url:\s*'([^']+)'", html)
+        if not mv:
             return {"parse": 0, "msg": "无法获取播放地址"}
+        video_url = self._fix(mv.group(1).strip())
+        if not video_url:
+            return {"parse": 0, "msg": "无法获取播放地址"}
+        ph = {"User-Agent": UA, "Referer": self.host + "/"}
+        if cookie:
+            ph["Cookie"] = cookie
         return {
             "parse": 0,
             "jx": 0,
-            "url": proxy_url,
-            "header": self._string_map({"User-Agent": UA, "Referer": self.host + "/"}),
+            "url": video_url,
+            "header": self._string_map(ph),
         }
 
     def proxy(self, params):
@@ -206,27 +227,57 @@ class Spider(BaseSpider):
         code = m.group(1) if m else code
         if not code:
             return [404, "text/plain", ""]
-        get_url = self._fetch_play(code)
-        if not get_url:
+
+        # 独立完成：访问 embed 页，提取 cookie + video_url，不依赖实例缓存
+        embed_url = self._fix("/embed/%s" % quote(code, safe=""))
+        try:
+            req = urllib.request.Request(embed_url, headers={"User-Agent": UA, "Referer": self.host + "/"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                html = r.read().decode("utf-8", "replace")
+                set_cookie = r.headers.get_all("Set-Cookie") or []
+        except Exception:
+            return [404, "text/plain", "embed fail"]
+
+        # 从响应头提取 PHPSESSID cookie
+        cookie = ""
+        for c in set_cookie:
+            part = c.split(";", 1)[0].strip()
+            if part.startswith("PHPSESSID="):
+                cookie = part
+                break
+
+        # 从 HTML 提取 video_url
+        mv = re.search(r"video_url:\s*'([^']+)'", html)
+        if not mv:
             return [404, "text/plain", "no video_url"]
+        video_url = self._fix(mv.group(1).strip())
+        if not video_url:
+            return [404, "text/plain", "no video_url"]
+
+        # 提取备选 720p URL
+        alt_url = ""
+        ma = re.search(r"video_alt_url:\s*'([^']+)'", html)
+        if ma:
+            alt_url = self._fix(ma.group(1).strip())
+
         headers = {"User-Agent": UA, "Referer": self.host + "/"}
-        net = getattr(self, "net", None)
-        if net is not None and hasattr(net, "stream"):
-            try:
-                resp = net.stream(get_url, {"headers": headers, "timeout": 20000})
-                if not resp:
-                    return [404, "text/plain", ""]
-                code_n = resp.get("code") or 200
-                ct = resp.get("contentType") or resp.get("mime") or "video/mp4"
-                stream = resp.get("stream")
-                if stream is not None:
-                    return [code_n, ct, stream, {}]
-            except Exception:
-                pass
-        raw = self._get_bytes(get_url, headers=headers)
-        if raw is None:
-            return [404, "text/plain", ""]
-        return [200, "video/mp4", self._img_stream(raw), {}]
+        if cookie:
+            headers["Cookie"] = cookie
+
+        def _try(u):
+            raw = self._get_bytes(u, headers=headers)
+            if raw is None:
+                return None
+            return [200, "video/mp4", self._img_stream(raw), {}]
+
+        r = _try(video_url)
+        if r:
+            return r
+        if alt_url:
+            r = _try(alt_url)
+            if r:
+                return r
+        return [404, "text/plain", "no video_url"]
 
     def liveContent(self, url):
         return "[]"
@@ -304,7 +355,7 @@ class Spider(BaseSpider):
                 return {}
         return self._req_urllib(url, **kw)
 
-    def _req_urllib(self, url, **kw):
+    def _req_urllib_one(self, url, **kw):
         try:
             timeout = (kw.get("timeout") or 15000) / 1000.0
             data = None
@@ -319,6 +370,7 @@ class Spider(BaseSpider):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
+                self._save_play_cookies(resp.headers)
                 enc = (resp.headers.get("Content-Encoding") or "").lower()
                 if enc == "gzip":
                     raw = gzip.decompress(raw)
@@ -329,6 +381,30 @@ class Spider(BaseSpider):
         except Exception as e:
             return {"code": 0, "content": "", "headers": {}, "error": str(e)}
 
+    def _req_urllib(self, url, **kw):
+        p = urlsplit(url)
+        scheme = p.scheme or "https"
+        # 候选站点：先当前 url 的 host，再按 HOSTS 顺序尝试其余站点（内容同步，可 fallback）
+        cands = []
+        if p.netloc:
+            cands.append(scheme + "://" + p.netloc)
+        for h in self.hosts:
+            hh = h.rstrip("/")
+            if hh not in cands:
+                cands.append(hh)
+        last = None
+        for base in cands:
+            nhost = base.split("://", 1)[1] if "://" in base else base
+            new_url = urlunsplit((scheme, nhost, p.path, p.query, p.fragment))
+            resp = self._req_urllib_one(new_url, **kw)
+            if not resp.get("error") and 200 <= (resp.get("code") or 0) < 300 and resp.get("content"):
+                with self._lock:
+                    self.host = base
+                    self._good_host = base
+                return resp
+            last = resp
+        return last if last else {"code": 0, "content": "", "headers": {}, "error": "all hosts failed"}
+
     def _get_html(self, url, **kw):
         resp = self._req(url, **kw)
         if resp.get("error"):
@@ -337,6 +413,21 @@ class Spider(BaseSpider):
         if not 200 <= code < 300:
             return None
         return self._to_text(resp.get("content", ""))
+
+    def _save_play_cookies(self, headers):
+        try:
+            for c in (headers.get_all("Set-Cookie") or []):
+                part = c.split(";", 1)[0].strip()
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    self._play_cookies[k] = v
+        except Exception:
+            pass
+
+    def _play_cookie_header(self):
+        if not self._play_cookies:
+            return ""
+        return "; ".join("%s=%s" % (k, v) for k, v in self._play_cookies.items())
 
     def _get_bytes(self, url, **kw):
         net = getattr(self, "net", None)
@@ -361,8 +452,14 @@ class Spider(BaseSpider):
                     return bytes(content)
                 return content
             except Exception:
-                return None
-        return None
+                pass
+        # urllib 兜底（net 不可用或请求失败时）
+        try:
+            req = urllib.request.Request(url, headers=kw.get("headers") or {"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=(kw.get("timeout") or 20000) / 1000.0) as resp:
+                return resp.read()
+        except Exception:
+            return None
 
     def _fix(self, u):
         if not u:
@@ -428,7 +525,14 @@ class Spider(BaseSpider):
         if not m:
             return ""
         url = m.group(1).strip()
-        return self._fix(url) if url else ""
+        main = self._fix(url) if url else ""
+        # 同时缓存 720p 备选
+        ma = re.search(r"video_alt_url:\s*'([^']+)'", html)
+        if ma:
+            alt = self._fix(ma.group(1).strip())
+            if alt:
+                self._alt_urls[code] = alt
+        return main
 
     def _proxy_url(self, params):
         url = ""

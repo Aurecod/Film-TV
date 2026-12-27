@@ -55,6 +55,7 @@ class Spider(BaseSpider):
         self._master_url = ""
         self._cat_sort = {}
         self._cat_pagecount = {}
+        self._actor_video_cache = {}  # {internal_actorId: set(vod_ids)}
 
     def init(self, extend=""):
         self.options = extend if isinstance(extend, dict) else {}
@@ -110,8 +111,14 @@ class Spider(BaseSpider):
             if len(parts) == 3:
                 ftype, fval = parts[1], unquote(parts[2])
                 if not fval or fval == "_":
-                    items = self._fetch_folder_entries(ftype)
-                    return {"list": items, "page": pg, "pagecount": pg if len(items) < PAGE_SIZE else 9999, "limit": PAGE_SIZE, "total": 999999}
+                    # 列表页支持分页（仅 actor）
+                    if ftype == "actor":
+                        items = self._fetch_folder_entries(ftype, pg)
+                        pagecount = self._cat_pagecount.get("folder_actor_list", 9999 if len(items) >= PAGE_SIZE else pg)
+                    else:
+                        items = self._fetch_folder_entries(ftype)
+                        pagecount = 9999 if len(items) >= PAGE_SIZE else pg
+                    return {"list": items, "page": pg, "pagecount": pagecount, "limit": PAGE_SIZE, "total": 999999}
                 items = self._fetch_folder(ftype, fval, pg)
                 return self._page([self._vod(x) for x in items], pg, self._folder_pagecount(ftype, fval))
         items = self._fetch_list(tid, pg, extend)
@@ -451,6 +458,10 @@ class Spider(BaseSpider):
             vid = m.group(2)
             if vid in seen:
                 continue
+            # 过滤固定推荐位：检查 window 内是否有 mgn-picture/mg-picture 或 mgn-title/mg-title
+            window = html[m.start():m.start() + 4000]
+            if not ("mgn-picture" in window or "mg-picture" in window or "mgn-title" in window or "mg-title" in window):
+                continue
             window = html[m.start():m.start() + 4000]
             title = ""
             tm = re.search(r'title="([^"]*)"', window)
@@ -604,11 +615,12 @@ class Spider(BaseSpider):
         pc = self._parse_pagecount(html)
         if pc:
             self._cat_pagecount[tid] = pc
-        return items
+        return items[:PAGE_SIZE]
 
     def _fetch_search(self, keyword, pg):
+        pg = self._int(pg, 1)
         enc = quote(keyword, safe="")
-        url = "%s/search/A片/%s?tab=movie&page=%d" % (HOST, enc, pg)
+        url = f"{HOST}/search/A%E7%89%87/{enc}?tab=movie&page={pg}"
         html = self._get_html(url)
         if not html:
             return []
@@ -616,7 +628,7 @@ class Spider(BaseSpider):
         pc = self._parse_pagecount(html)
         if pc:
             self._cat_pagecount["search_" + keyword] = pc
-        return items
+        return items[:PAGE_SIZE]
 
     def _search_pagecount(self, keyword):
         return self._cat_pagecount.get("search_" + keyword)
@@ -630,9 +642,13 @@ class Spider(BaseSpider):
             return self._int(m.group(1), 0)
         return 0
 
-    def _fetch_folder_entries(self, ftype):
-        url_map = {"actor": "/actor/list/1-1-1.html", "issuer": "/issuer", "movieset": "/moviesets", "keyword": "/keywords/movie"}
-        url = HOST + url_map.get(ftype, "/issuer")
+    def _fetch_folder_entries(self, ftype, pg=1):
+        if ftype == "actor":
+            # 女优列表分页: /actor/list/1-1-{pg}.html
+            url = "%s/actor/list/1-1-%d.html" % (HOST, pg)
+        else:
+            url_map = {"actor": "/actor/list/1-1-1.html", "issuer": "/issuer", "movieset": "/moviesets", "keyword": "/keywords/movie"}
+            url = HOST + url_map.get(ftype, "/issuer")
         html = self._get_html(url)
         if not html:
             return []
@@ -647,6 +663,10 @@ class Spider(BaseSpider):
                 pm = re.search(r'<img[^>]*src="([^"]+)"', window)
                 items.append(self._folder_vod("actor", vid, nm, None, pm.group(1) if pm else ""))
                 seen.add(vid)
+            # 解析女优列表总页数
+            pc = self._parse_pagecount(html)
+            if pc:
+                self._cat_pagecount["folder_actor_list"] = pc
         elif ftype == "issuer":
             for m in re.finditer(r'<a[^>]*href="(/issuer/[^"]*)"[^>]*data-issuer-name="([^"]*)"[^>]*>', html):
                 href, nm = self._unescape(m.group(1)), self._unescape(m.group(2))
@@ -687,19 +707,77 @@ class Spider(BaseSpider):
 
     def _fetch_folder(self, ftype, fval, pg):
         if ftype == "actor":
-            url = "%s/actor/detail/%s.html?page=%d" % (HOST, quote(str(fval or ""), safe=""), pg)
+            # 女优视频列表用单独页面 /actor/movie/{pg}-0-2-1/{internal_actorId}.html
+            # 先从详情页提取内部 actorId
+            cache_key = "actor_internal_id_%s" % fval
+            internal_id = self._cat_pagecount.get(cache_key)
+            if not internal_id:
+                url = "%s/actor/detail/%s.html" % (HOST, quote(str(fval or ""), safe=""))
+                html = self._get_html(url)
+                if not html:
+                    return []
+                # 提取内部 actorId: 从 window.__SITE_TRACKER_PAGE_CONFIG__ 或 movielist 链接
+                m = re.search(r'actorId\s*:\s*"([^"]+)"', html)
+                if not m:
+                    m = re.search(r'/actor/movie/([0-9a-f-]+)\.html', html)
+                if m:
+                    internal_id = m.group(1)
+                    self._cat_pagecount[cache_key] = internal_id
+            if not internal_id:
+                return []
+            
+            # 请求电影列表页
+            url = "%s/actor/movie/%d-0-2-1/%s.html" % (HOST, pg, internal_id)
+            html = self._get_html(url)
+            if not html:
+                return []
+            items = self._parse_cards(html)
+            pc = self._parse_pagecount(html)
+            if pc:
+                self._cat_pagecount["folder_%s_%s" % (ftype, fval)] = pc
+            elif pg == 1:
+                pass
+            
+            # 跨页去重：使用实例缓存
+            if internal_id not in self._actor_video_cache:
+                self._actor_video_cache[internal_id] = set()
+            seen_vids = self._actor_video_cache[internal_id]
+            unique_items = []
+            new_count = 0
+            for item in items:
+                vid = item.get("id")
+                if vid and vid not in seen_vids:
+                    seen_vids.add(vid)
+                    unique_items.append(item)
+                    new_count += 1
+            
+            # 记录真实最后一页（去重后仍有内容的最后一页）
+            real_end_key = "folder_%s_%s_real_end" % (ftype, fval)
+            if new_count > 0:
+                self._cat_pagecount[real_end_key] = pg
+            else:
+                # 本页无新内容：使用记录的真实最后一页作为 pagecount
+                real_end = self._cat_pagecount.get(real_end_key, pg)
+                self._cat_pagecount["folder_%s_%s" % (ftype, fval)] = real_end
+                # 清空缓存以便下次刷新
+                self._actor_video_cache[internal_id] = set()
+                return []
+            return unique_items
         else:
             fval = str(fval or "")
             path = quote(fval, safe="/") if fval else ""
             url = HOST + path + ("?page=%d&sort=5" % pg if "?" not in fval else "&page=%d" % pg)
-        html = self._get_html(url)
-        if not html:
-            return []
-        items = self._parse_cards(html)
-        pc = self._parse_pagecount(html)
-        if pc:
-            self._cat_pagecount["folder_%s_%s" % (ftype, fval)] = pc
-        return items
+            html = self._get_html(url)
+            if not html:
+                return []
+            items = self._parse_cards(html)
+            pc = self._parse_pagecount(html)
+            if pc:
+                self._cat_pagecount["folder_%s_%s" % (ftype, fval)] = pc
+            elif ftype in ("keyword", "movieset"):
+                # 这些类型可能无分页，若解析不到则默认 1
+                self._cat_pagecount["folder_%s_%s" % (ftype, fval)] = 1
+            return items
 
     def _folder_pagecount(self, ftype, fval):
         return self._cat_pagecount.get("folder_%s_%s" % (ftype, fval))
